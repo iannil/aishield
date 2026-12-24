@@ -1,9 +1,8 @@
 use crate::alerts::AlertQueue;
 use crate::protocol::{AlertAction, DaemonRequest, DaemonResponse};
 use crate::watcher::{start_watcher, WatcherHandle, DEFAULT_DEBOUNCE};
-use aishield_core::hash::hash_file_sha256;
 use aishield_core::llm::{LlmConfig, LocalModelJudge, OpenAiCompatProvider};
-use aishield_core::{Decision, ScanReport, ScannerPipeline, Storage, DEFAULT_MAX_FILE_BYTES};
+use aishield_core::{Decision, ScanReport, ScannerPipeline, Storage};
 use aishield_platform::{
     ipc_connect, read_frame_bounded, write_frame, IpcEndpoint, IpcServer, IpcStream,
     MAX_IPC_FRAME_BYTES,
@@ -37,6 +36,7 @@ pub struct DaemonHandle {
     endpoint: IpcEndpoint,
     shutdown: Arc<AtomicBool>,
     accept_exited: Arc<AtomicBool>,
+    accept_error: Arc<Mutex<Option<String>>>,
     watcher: Option<WatcherHandle>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -85,6 +85,14 @@ impl DaemonHandle {
             watcher.stop();
             watcher.join()?;
         }
+        if let Some(err) = self
+            .accept_error
+            .lock()
+            .map_err(|_| anyhow::anyhow!("daemon accept_error mutex poisoned"))?
+            .take()
+        {
+            bail!("daemon accept loop failed: {err}");
+        }
         Ok(())
     }
 }
@@ -111,6 +119,7 @@ struct DaemonState {
     model_configured: bool,
     shutdown: Arc<AtomicBool>,
     accept_exited: Arc<AtomicBool>,
+    accept_error: Arc<Mutex<Option<String>>>,
     active_workers: Arc<AtomicUsize>,
 }
 
@@ -229,6 +238,7 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let accept_exited = Arc::new(AtomicBool::new(false));
+    let accept_error = Arc::new(Mutex::new(None));
     let active_workers = Arc::new(AtomicUsize::new(0));
     let state = Arc::new(DaemonState {
         endpoint: config.endpoint.clone(),
@@ -240,6 +250,7 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
         model_configured,
         shutdown: Arc::clone(&shutdown),
         accept_exited: Arc::clone(&accept_exited),
+        accept_error: Arc::clone(&accept_error),
         active_workers,
     });
 
@@ -316,7 +327,14 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
                     Err(err) if is_transient_accept_error(&err) => {
                         std::thread::sleep(ACCEPT_ERROR_RETRY_DELAY);
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        if !accept_state.shutdown.load(Ordering::SeqCst) {
+                            let msg = format!("{err:#}");
+                            eprintln!("aishield daemon accept error: {msg}");
+                            if let Ok(mut guard) = accept_state.accept_error.lock() {
+                                *guard = Some(msg);
+                            }
+                        }
                         break;
                     }
                 }
@@ -332,6 +350,7 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
         endpoint: config.endpoint,
         shutdown,
         accept_exited,
+        accept_error,
         watcher,
         accept_thread: Some(accept_thread),
     })
@@ -576,26 +595,6 @@ fn resolve_alert(state: &DaemonState, alert_id: u64, action: AlertAction) -> Res
                 bail!("cannot quarantine alert {alert_id}: report has no SHA-256 hash");
             };
             let target_path = Path::new(&alert.report.target);
-            let meta = std::fs::symlink_metadata(target_path).with_context(|| {
-                format!(
-                    "cannot quarantine missing or inaccessible target: {}",
-                    target_path.display()
-                )
-            })?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                bail!(
-                    "cannot quarantine non-regular file target: {}",
-                    target_path.display()
-                );
-            }
-            let actual_sha =
-                hash_file_sha256(target_path, DEFAULT_MAX_FILE_BYTES.saturating_mul(50))?;
-            if actual_sha != expected_sha {
-                bail!(
-                    "cannot quarantine {}: file changed since alert (expected {expected_sha}, got {actual_sha})",
-                    target_path.display()
-                );
-            }
             let reason_json = serde_json::to_string(&serde_json::json!({
                 "alert_id": alert.id,
                 "source": alert.source,
@@ -605,7 +604,12 @@ fn resolve_alert(state: &DaemonState, alert_id: u64, action: AlertAction) -> Res
                 .storage
                 .lock()
                 .map_err(|_| anyhow::anyhow!("daemon storage mutex poisoned"))?;
-            storage.quarantine_file(target_path, &state.quarantine_dir, &reason_json)?;
+            storage.quarantine_file_with_expected_sha(
+                target_path,
+                &state.quarantine_dir,
+                &reason_json,
+                Some(expected_sha),
+            )?;
         }
         AlertAction::Block => {
             let Some(sha) = alert.report.sha256.as_deref() else {

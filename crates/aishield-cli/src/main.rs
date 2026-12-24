@@ -16,11 +16,12 @@ use aishield_daemon::{
 };
 use aishield_platform::{
     agent_watch_dirs, default_app_paths, default_ipc_endpoint, AppPaths, IpcEndpoint,
+    MAX_IPC_FRAME_BYTES,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
@@ -222,6 +223,54 @@ fn default_claude_settings_path() -> Result<PathBuf> {
     Ok(home.join(".claude").join("settings.json"))
 }
 
+fn fallback_reason_for_ipc_error(err: &anyhow::Error) -> &'static str {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::NotFound
+            ) {
+                return "(daemon offline; Layer 0 fallback)";
+            }
+        }
+    }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    if msg.contains("daemon unreachable") {
+        "(daemon offline; Layer 0 fallback)"
+    } else if msg.contains("exceeds maximum") {
+        "(payload exceeds IPC frame limit; Layer 0 fallback)"
+    } else {
+        "(daemon IPC timeout/error; Layer 0 fallback)"
+    }
+}
+
+fn run_layer0_fallback(
+    tool_name: &str,
+    args_json: &str,
+    cwd: Option<&Path>,
+    reason_suffix: &str,
+) -> ClaudePreToolUseOutput {
+    let pipe = ScannerPipeline::default_mvp(None);
+    match pipe.scan_tool_call(
+        "claude-code",
+        tool_name,
+        args_json,
+        cwd,
+        None,
+        "hook:claude-code",
+    ) {
+        Ok(report) => {
+            let mut out = decision_to_hook_output(&report);
+            out.permission_decision_reason.push(' ');
+            out.permission_decision_reason.push_str(reason_suffix);
+            out
+        }
+        Err(err) => ask_output(format!(
+            "aishield: Layer 0 fallback failed ({err}); manual confirmation required {reason_suffix}"
+        )),
+    }
+}
+
 fn run_claude_code_hook<R: Read>(
     reader: R,
     endpoint: &IpcEndpoint,
@@ -271,6 +320,18 @@ fn run_claude_code_hook<R: Read>(
         cwd: cwd.clone(),
     };
 
+    let frame_exceeds_limit = serde_json::to_string(&req)
+        .map(|s| s.len() > MAX_IPC_FRAME_BYTES)
+        .unwrap_or(false);
+    if frame_exceeds_limit {
+        return Ok(run_layer0_fallback(
+            &input.tool_name,
+            &args_json,
+            cwd.as_deref(),
+            "(payload exceeds IPC frame limit; Layer 0 fallback)",
+        ));
+    }
+
     match send_request(endpoint, &req, DAEMON_IPC_TIMEOUT) {
         Ok(DaemonResponse::ScanResult(report)) => Ok(decision_to_hook_output(&report)),
         Ok(DaemonResponse::Error { message }) => Ok(ask_output(format!(
@@ -279,26 +340,14 @@ fn run_claude_code_hook<R: Read>(
         Ok(other) => Ok(ask_output(format!(
             "aishield: unexpected daemon response ({other:?}); manual confirmation required"
         ))),
-        Err(_) => {
-            let pipe = ScannerPipeline::default_mvp(None);
-            match pipe.scan_tool_call(
-                "claude-code",
+        Err(err) => {
+            let reason_suffix = fallback_reason_for_ipc_error(&err);
+            Ok(run_layer0_fallback(
                 &input.tool_name,
                 &args_json,
                 cwd.as_deref(),
-                None,
-                "hook:claude-code",
-            ) {
-                Ok(report) => {
-                    let mut out = decision_to_hook_output(&report);
-                    out.permission_decision_reason
-                        .push_str(" (daemon offline; Layer 0 fallback)");
-                    Ok(out)
-                }
-                Err(err) => Ok(ask_output(format!(
-                    "aishield: Layer 0 fallback failed ({err}); manual confirmation required (daemon offline; Layer 0 fallback)"
-                ))),
-            }
+                reason_suffix,
+            ))
         }
     }
 }
@@ -1198,5 +1247,73 @@ mod tests {
         let (after_code, _) =
             execute_command_with(status_after, Some(&paths), Some(&endpoint), None).unwrap();
         assert_eq!(after_code, 1);
+    }
+
+    #[test]
+    fn fallback_reason_for_ipc_error_distinguishes_offline_oversized_and_timeout() {
+        let refused = anyhow::Error::from(std::io::Error::from(ErrorKind::ConnectionRefused))
+            .context("failed to connect to daemon");
+        assert_eq!(
+            fallback_reason_for_ipc_error(&refused),
+            "(daemon offline; Layer 0 fallback)"
+        );
+
+        let not_found = anyhow::Error::from(std::io::Error::from(ErrorKind::NotFound))
+            .context("failed to stat IPC socket");
+        assert_eq!(
+            fallback_reason_for_ipc_error(&not_found),
+            "(daemon offline; Layer 0 fallback)"
+        );
+
+        let unreachable = anyhow::anyhow!("Daemon unreachable at endpoint");
+        assert_eq!(
+            fallback_reason_for_ipc_error(&unreachable),
+            "(daemon offline; Layer 0 fallback)"
+        );
+
+        let oversized = anyhow::anyhow!(
+            "IPC frame payload (1200000 bytes) exceeds maximum 1048576 bytes"
+        )
+        .context("failed to send daemon request");
+        assert_eq!(
+            fallback_reason_for_ipc_error(&oversized),
+            "(payload exceeds IPC frame limit; Layer 0 fallback)"
+        );
+
+        let timed_out = anyhow::Error::from(std::io::Error::from(ErrorKind::TimedOut))
+            .context("failed to read daemon response");
+        assert_eq!(
+            fallback_reason_for_ipc_error(&timed_out),
+            "(daemon IPC timeout/error; Layer 0 fallback)"
+        );
+
+        let other = anyhow::anyhow!("unexpected EOF in IPC frame before newline delimiter");
+        assert_eq!(
+            fallback_reason_for_ipc_error(&other),
+            "(daemon IPC timeout/error; Layer 0 fallback)"
+        );
+    }
+
+    #[test]
+    fn hook_run_claude_code_labels_oversized_serialized_request_accurately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let endpoint = temp_ipc_endpoint(tmp.path());
+        // 350 KB of double-quotes in JSON stdin is ~700 KB (< MAX_HOOK_STDIN_BYTES = 1 MiB),
+        // but double-escaping inside DaemonRequest::EvaluateToolCall.args_json reaches ~1.4 MiB (> 1 MiB).
+        let payload = serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": { "content": "\"".repeat(350 * 1024) },
+            "cwd": tmp.path().to_string_lossy()
+        });
+        let raw = payload.to_string();
+        assert!(raw.len() < MAX_HOOK_STDIN_BYTES);
+
+        let out = run_claude_code_hook(raw.as_bytes(), &endpoint).unwrap();
+        assert!(
+            out.permission_decision_reason
+                .contains("(payload exceeds IPC frame limit; Layer 0 fallback)"),
+            "{}",
+            out.permission_decision_reason
+        );
     }
 }

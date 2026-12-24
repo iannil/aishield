@@ -33,7 +33,7 @@ pub fn install_git_hooks(repo_path: &Path, aishield_bin: &Path) -> Result<Vec<Pa
             String::new()
         };
 
-        let base = strip_marked_block(&existing);
+        let (base, _) = strip_marked_block(&existing);
         let block = render_hook_block(hook_name, &quoted_bin);
         let updated = if base.trim().is_empty() {
             format!("#!/bin/sh\n\n{block}\n")
@@ -73,11 +73,10 @@ pub fn uninstall_git_hooks(repo_path: &Path) -> Result<usize> {
 
         let content = fs::read_to_string(&hook_path)
             .with_context(|| format!("read git hook {}", hook_path.display()))?;
-        if !content.contains(BEGIN_MARKER) {
+        let (remaining, changed) = strip_marked_block(&content);
+        if !changed {
             continue;
         }
-
-        let remaining = strip_marked_block(&content);
         if has_meaningful_content(&remaining) {
             let normalized = format!("{}\n", remaining.trim_end_matches('\n'));
             fs::write(&hook_path, normalized)
@@ -94,9 +93,19 @@ pub fn uninstall_git_hooks(repo_path: &Path) -> Result<usize> {
 
 fn validated_hooks_dir(repo_path: &Path, create_if_missing: bool) -> Result<PathBuf> {
     let git_dir = repo_path.join(".git");
-    if let Some(meta) = metadata_rejecting_symlink(&git_dir, ".git")? {
-        if !meta.is_dir() {
-            bail!(".git path is not a directory: {}", git_dir.display());
+    match metadata_rejecting_symlink(&git_dir, ".git")? {
+        Some(meta) => {
+            if !meta.is_dir() {
+                bail!(".git path is not a directory: {}", git_dir.display());
+            }
+        }
+        None => {
+            if create_if_missing {
+                bail!(
+                    "not a git repository (missing .git directory): {}",
+                    repo_path.display()
+                );
+            }
         }
     }
 
@@ -136,7 +145,7 @@ _aishield_bin={quoted_bin}
 {rev_guard_and_range}
 if [ -n "$_aishield_prev" ] && [ -n "$_aishield_new" ] && command -v git >/dev/null 2>&1; then
   git diff --name-only "$_aishield_prev" "$_aishield_new" -- \
-    'SKILL.md' 'CLAUDE.md' 'AGENTS.md' '.cursorrules' '.windsurfrules' 'mcp.json' 'package.json' \
+    ':(glob)**/SKILL.md' ':(glob)**/CLAUDE.md' ':(glob)**/AGENTS.md' ':(glob)**/.cursorrules' ':(glob)**/.windsurfrules' ':(glob)**/mcp.json' ':(glob)**/.mcp.json' ':(glob)**/package.json' \
     2>/dev/null | while IFS= read -r _aishield_file; do
     [ -f "$_aishield_file" ] || continue
     "$_aishield_bin" scan "$_aishield_file" --no-store >/dev/null 2>&1 || \
@@ -147,24 +156,41 @@ fi
     )
 }
 
-fn strip_marked_block(content: &str) -> String {
+fn strip_marked_block(content: &str) -> (String, bool) {
     let mut kept = Vec::new();
+    let mut pending = Vec::new();
     let mut inside = false;
+    let mut changed = false;
+
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed == BEGIN_MARKER {
+            if inside {
+                kept.append(&mut pending);
+            }
             inside = true;
+            pending.push(line);
             continue;
         }
         if inside {
+            pending.push(line);
             if trimmed == END_MARKER {
                 inside = false;
+                pending.clear();
+                changed = true;
             }
             continue;
         }
         kept.push(line);
     }
-    kept.join("\n")
+
+    if !changed {
+        return (content.to_string(), false);
+    }
+    if inside {
+        kept.extend(pending);
+    }
+    (kept.join("\n"), true)
 }
 
 fn has_meaningful_content(content: &str) -> bool {
@@ -268,5 +294,49 @@ mod tests {
         let dir_err =
             install_git_hooks(dir2.path(), Path::new("/usr/local/bin/aishield")).unwrap_err();
         assert!(dir_err.to_string().contains("symlink"), "{dir_err}");
+    }
+
+    #[test]
+    fn git_install_requires_existing_git_directory() {
+        let dir = tempdir().unwrap();
+        let err =
+            install_git_hooks(dir.path(), Path::new("/usr/local/bin/aishield")).unwrap_err();
+        assert!(err.to_string().contains(".git"), "{err}");
+        assert!(!dir.path().join(".git").exists());
+    }
+
+    #[test]
+    fn git_strip_marked_block_preserves_unpaired_begin_marker() {
+        let unpaired = "#!/bin/sh\necho before\n# BEGIN aishield-hook\necho user tail\n";
+        let (stripped, changed) = strip_marked_block(unpaired);
+        assert!(!changed);
+        assert_eq!(stripped, unpaired);
+
+        let dir = tempdir().unwrap();
+        let hooks_dir = dir.path().join(".git").join("hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let post_checkout = hooks_dir.join("post-checkout");
+        fs::write(&post_checkout, unpaired).unwrap();
+
+        let removed = uninstall_git_hooks(dir.path()).unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(fs::read_to_string(&post_checkout).unwrap(), unpaired);
+    }
+
+    #[test]
+    fn git_hook_block_includes_nested_glob_pathspecs_and_dot_mcp_json() {
+        let block = render_hook_block("post-checkout", "'/usr/local/bin/aishield'");
+        for expected in [
+            "':(glob)**/SKILL.md'",
+            "':(glob)**/CLAUDE.md'",
+            "':(glob)**/AGENTS.md'",
+            "':(glob)**/.cursorrules'",
+            "':(glob)**/.windsurfrules'",
+            "':(glob)**/mcp.json'",
+            "':(glob)**/.mcp.json'",
+            "':(glob)**/package.json'",
+        ] {
+            assert!(block.contains(expected), "missing {expected} in:\n{block}");
+        }
     }
 }

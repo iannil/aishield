@@ -435,14 +435,18 @@ mod windows_impl {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY,
-        ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER,
+        ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GENERIC_READ,
+        GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
     };
-    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING,
         PIPE_ACCESS_DUPLEX,
@@ -451,9 +455,8 @@ mod windows_impl {
         ConnectNamedPipe, CreateNamedPipeW, SetNamedPipeHandleState, WaitNamedPipeW, PIPE_NOWAIT,
         PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    // Protected DACL (`D:P`) prevents inheritance from widening permissions beyond owner-only.
-    const OWNER_ONLY_SDDL: &str = "D:P(A;;GA;;;OW)";
     const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
     const MAX_PIPE_INSTANCES: u32 = 64;
 
@@ -499,9 +502,102 @@ mod windows_impl {
         }
     }
 
+    struct TokenHandle(HANDLE);
+
+    impl Drop for TokenHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct SidStringGuard(windows_sys::core::PWSTR);
+
+    impl Drop for SidStringGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0.cast());
+                }
+            }
+        }
+    }
+
+    fn current_user_sid_string() -> Result<String> {
+        let mut token_raw: HANDLE = ptr::null_mut();
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) };
+        if opened == 0 {
+            return Err(io::Error::last_os_error()).context("OpenProcessToken failed");
+        }
+        let token = TokenHandle(token_raw);
+
+        let mut needed_len: u32 = 0;
+        let probe_ok = unsafe {
+            GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed_len)
+        };
+        if probe_ok != 0 {
+            bail!("GetTokenInformation(TokenUser) unexpectedly succeeded with zero-length buffer");
+        }
+        let probe_err = io::Error::last_os_error();
+        if probe_err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed_len == 0 {
+            return Err(probe_err).context("GetTokenInformation(TokenUser) size query failed");
+        }
+
+        // Allocate pointer-aligned storage for TOKEN_USER.
+        let word_count = (needed_len as usize).div_ceil(size_of::<usize>());
+        let mut buf = vec![0usize; word_count];
+        let mut actual_len: u32 = 0;
+        let info_ok = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                needed_len,
+                &mut actual_len,
+            )
+        };
+        if info_ok == 0 {
+            return Err(io::Error::last_os_error()).context("GetTokenInformation(TokenUser) failed");
+        }
+        if (actual_len as usize) < size_of::<TOKEN_USER>() {
+            bail!(
+                "GetTokenInformation(TokenUser) returned truncated buffer ({actual_len} bytes)"
+            );
+        }
+
+        let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+        let user_sid = token_user.User.Sid;
+        if user_sid.is_null() {
+            bail!("GetTokenInformation(TokenUser) returned null SID");
+        }
+
+        let mut sid_str_ptr: windows_sys::core::PWSTR = ptr::null_mut();
+        let conv_ok = unsafe { ConvertSidToStringSidW(user_sid, &mut sid_str_ptr) };
+        if conv_ok == 0 || sid_str_ptr.is_null() {
+            return Err(io::Error::last_os_error()).context("ConvertSidToStringSidW failed");
+        }
+        let _sid_guard = SidStringGuard(sid_str_ptr);
+
+        let mut len = 0usize;
+        unsafe {
+            while *sid_str_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(sid_str_ptr, len);
+            String::from_utf16(slice).context("SID string is not valid UTF-16")
+        }
+    }
+
     fn create_pipe_instance(pipe_name: &str, first_instance: bool, nonblocking: bool) -> Result<PipeHandle> {
         let wide_name = to_wide_null(pipe_name);
-        let wide_sddl = to_wide_null(OWNER_ONLY_SDDL);
+        // Protected DACL (`D:P`) granting Generic All solely to the current token user SID
+        // so elevated and non-elevated processes of the same user interoperate safely.
+        let sid = current_user_sid_string()?;
+        let sddl = format!("D:P(A;;GA;;;{sid})");
+        let wide_sddl = to_wide_null(&sddl);
 
         let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
         let ok = unsafe {

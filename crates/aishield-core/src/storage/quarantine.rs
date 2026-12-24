@@ -85,6 +85,16 @@ impl Storage {
         quarantine_dir: &Path,
         reason_json: &str,
     ) -> Result<QuarantineItem> {
+        self.quarantine_file_with_expected_sha(target, quarantine_dir, reason_json, None)
+    }
+
+    pub fn quarantine_file_with_expected_sha(
+        &self,
+        target: &Path,
+        quarantine_dir: &Path,
+        reason_json: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<QuarantineItem> {
         let meta =
             fs::symlink_metadata(target).with_context(|| format!("stat {}", target.display()))?;
         if meta.file_type().is_symlink() {
@@ -120,8 +130,17 @@ impl Storage {
             }
         }
 
-        fs::create_dir_all(quarantine_dir)?;
         let sha256 = hash_file_sha256(&canon, DEFAULT_MAX_FILE_BYTES.saturating_mul(50))?;
+        if let Some(expected) = expected_sha256 {
+            if sha256 != expected {
+                bail!(
+                    "cannot quarantine {}: file changed since alert (expected {expected}, got {sha256})",
+                    canon.display()
+                );
+            }
+        }
+
+        fs::create_dir_all(quarantine_dir)?;
         let ts = Utc::now().format("%Y%m%d%H%M%S").to_string();
         let nonce_hex = generate_vault_nonce_hex()?;
         let raw_name = canon
@@ -379,5 +398,35 @@ mod tests {
         let io_err = err.downcast_ref::<io::Error>().unwrap();
         assert_eq!(io_err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(&dst).unwrap(), "preexisting");
+    }
+
+    #[test]
+    fn quarantine_with_expected_sha_refuses_mismatch_and_leaves_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_dir = dir.path().join("vault");
+        let f = dir.path().join("changing.sh");
+        fs::write(&f, "modified content").unwrap();
+
+        let store = Storage::open_in_memory().unwrap();
+        let wrong_sha = "0".repeat(64);
+        let err = store
+            .quarantine_file_with_expected_sha(&f, &vault_dir, r#"{"rule":"test"}"#, Some(&wrong_sha))
+            .unwrap_err();
+        assert!(err.to_string().contains("file changed"), "{err}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), "modified content");
+        assert!(!vault_dir.exists());
+        assert!(store.quarantine_list().unwrap().is_empty());
+
+        let actual_sha = hash_file_sha256(&f, DEFAULT_MAX_FILE_BYTES).unwrap();
+        let item = store
+            .quarantine_file_with_expected_sha(
+                &f,
+                &vault_dir,
+                r#"{"rule":"test"}"#,
+                Some(&actual_sha),
+            )
+            .unwrap();
+        assert_eq!(item.sha256, actual_sha);
+        assert!(!f.exists());
     }
 }
