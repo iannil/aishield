@@ -1,14 +1,16 @@
 use crate::alerts::AlertQueue;
 use crate::protocol::{AlertAction, DaemonRequest, DaemonResponse};
+use aishield_core::hash::hash_file_sha256;
 use aishield_core::llm::{LlmConfig, LocalModelJudge, OpenAiCompatProvider};
-use aishield_core::{Decision, ScannerPipeline, Storage};
+use aishield_core::{Decision, ScanReport, ScannerPipeline, Storage, DEFAULT_MAX_FILE_BYTES};
 use aishield_platform::{
     ipc_connect, read_frame_bounded, write_frame, IpcEndpoint, IpcServer, IpcStream,
+    MAX_IPC_FRAME_BYTES,
 };
 use anyhow::{bail, Context, Result};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -16,6 +18,8 @@ use std::time::Duration;
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WAKE_TIMEOUT: Duration = Duration::from_millis(100);
 const ACCEPT_ERROR_RETRY_DELAY: Duration = Duration::from_millis(20);
+const MAX_ACTIVE_WORKERS: usize = 32;
+const MAX_SCAN_SOURCE_CHARS: usize = 128;
 
 /// Configuration used to start a local `aishield-daemon` instance.
 #[derive(Debug, Clone)]
@@ -31,6 +35,7 @@ pub struct DaemonConfig {
 pub struct DaemonHandle {
     endpoint: IpcEndpoint,
     shutdown: Arc<AtomicBool>,
+    accept_exited: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -42,7 +47,8 @@ impl DaemonHandle {
 
     /// Signals the daemon accept loop to stop.
     pub fn shutdown(&self) {
-        if !self.shutdown.swap(true, Ordering::SeqCst) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if !self.accept_exited.load(Ordering::SeqCst) {
             wake_accept_loop(&self.endpoint);
         }
     }
@@ -70,12 +76,61 @@ impl Drop for DaemonHandle {
 
 struct DaemonState {
     endpoint: IpcEndpoint,
+    db_path: PathBuf,
     pipeline: ScannerPipeline,
     storage: Mutex<Storage>,
     alerts: AlertQueue,
     quarantine_dir: PathBuf,
     model_configured: bool,
     shutdown: Arc<AtomicBool>,
+    accept_exited: Arc<AtomicBool>,
+    active_workers: Arc<AtomicUsize>,
+}
+
+/// RAII guard that ensures `accept_exited` is marked `true` when the accept loop returns.
+struct AcceptExitGuard {
+    accept_exited: Arc<AtomicBool>,
+}
+
+impl Drop for AcceptExitGuard {
+    fn drop(&mut self) {
+        self.accept_exited.store(true, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard tracking an active IPC worker thread slot against `MAX_ACTIVE_WORKERS`.
+struct WorkerSlotGuard {
+    active_workers: Arc<AtomicUsize>,
+}
+
+impl WorkerSlotGuard {
+    fn try_acquire(active_workers: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut current = active_workers.load(Ordering::Acquire);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match active_workers.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active_workers: Arc::clone(active_workers),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        self.active_workers.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn wake_accept_loop(endpoint: &IpcEndpoint) {
@@ -146,14 +201,19 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
     })?;
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let accept_exited = Arc::new(AtomicBool::new(false));
+    let active_workers = Arc::new(AtomicUsize::new(0));
     let state = Arc::new(DaemonState {
         endpoint: config.endpoint.clone(),
+        db_path: config.db_path,
         pipeline,
         storage: Mutex::new(storage),
         alerts: AlertQueue::new(),
         quarantine_dir: config.quarantine_dir,
         model_configured,
         shutdown: Arc::clone(&shutdown),
+        accept_exited: Arc::clone(&accept_exited),
+        active_workers,
     });
 
     let accept_state = Arc::clone(&state);
@@ -161,18 +221,38 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
         .name("aishield-daemon-accept".to_string())
         .spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
-            while !accept_state.shutdown.load(Ordering::Acquire) {
+            let exit_guard = AcceptExitGuard {
+                accept_exited: Arc::clone(&accept_state.accept_exited),
+            };
+            while !accept_state.shutdown.load(Ordering::SeqCst) {
                 match server.accept() {
-                    Ok(stream) => {
-                        if accept_state.shutdown.load(Ordering::Acquire) {
+                    Ok(mut stream) => {
+                        if accept_state.shutdown.load(Ordering::SeqCst) {
                             drop(stream);
                             break;
                         }
                         workers.retain(|h| !h.is_finished());
+                        let Some(slot_guard) = WorkerSlotGuard::try_acquire(
+                            &accept_state.active_workers,
+                            MAX_ACTIVE_WORKERS,
+                        ) else {
+                            let _ = configure_stream_timeouts(&stream, SHUTDOWN_WAKE_TIMEOUT);
+                            if let Ok(json) = serde_json::to_string(&DaemonResponse::Error {
+                                message: "daemon busy: max concurrent connections reached"
+                                    .to_string(),
+                            }) {
+                                let _ = write_frame(&mut stream, &json);
+                            }
+                            drop(stream);
+                            continue;
+                        };
                         let worker_state = Arc::clone(&accept_state);
                         if let Ok(handle) = std::thread::Builder::new()
                             .name("aishield-daemon-client".to_string())
-                            .spawn(move || handle_client(stream, worker_state))
+                            .spawn(move || {
+                                let _slot_guard = slot_guard;
+                                handle_client(stream, worker_state);
+                            })
                         {
                             workers.push(handle);
                         }
@@ -185,6 +265,7 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
                     }
                 }
             }
+            drop(exit_guard);
             for worker in workers {
                 let _ = worker.join();
             }
@@ -194,6 +275,7 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
     Ok(DaemonHandle {
         endpoint: config.endpoint,
         shutdown,
+        accept_exited,
         accept_thread: Some(accept_thread),
     })
 }
@@ -247,14 +329,93 @@ fn handle_client(mut stream: IpcStream, state: Arc<DaemonState>) {
         ),
     };
 
-    if let Ok(json) = serde_json::to_string(&response) {
-        let _ = write_frame(&mut stream, &json);
-    }
+    let json = serialize_response_bounded(response).unwrap_or_else(|err| {
+        serde_json::to_string(&DaemonResponse::Error {
+            message: format!("failed to serialize daemon response: {err}"),
+        })
+        .unwrap_or_else(|_| r#"{"op":"error","message":"internal serialization error"}"#.to_string())
+    });
+    let _ = write_frame(&mut stream, &json);
     drop(stream);
 
-    if should_wake_shutdown {
+    if should_wake_shutdown && !state.accept_exited.load(Ordering::SeqCst) {
         wake_accept_loop(&state.endpoint);
     }
+}
+
+fn serialize_response_bounded(response: DaemonResponse) -> Result<String> {
+    match response {
+        DaemonResponse::Alerts(alerts) => {
+            let full = DaemonResponse::Alerts(alerts);
+            let json = serde_json::to_string(&full)?;
+            if json.len() <= MAX_IPC_FRAME_BYTES {
+                return Ok(json);
+            }
+            let DaemonResponse::Alerts(alerts) = full else {
+                unreachable!();
+            };
+            // Drop oldest alerts from the front (retaining the newest suffix) until it fits.
+            let mut lo = 1usize;
+            let mut hi = alerts.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let candidate = DaemonResponse::Alerts(alerts[mid..].to_vec());
+                let candidate_json = serde_json::to_string(&candidate)?;
+                if candidate_json.len() <= MAX_IPC_FRAME_BYTES {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            let trimmed = DaemonResponse::Alerts(alerts[lo..].to_vec());
+            serde_json::to_string(&trimmed).map_err(Into::into)
+        }
+        other => {
+            let json = serde_json::to_string(&other)?;
+            if json.len() <= MAX_IPC_FRAME_BYTES {
+                return Ok(json);
+            }
+            let err_resp = DaemonResponse::Error {
+                message: format!(
+                    "daemon response exceeds maximum IPC frame size of {MAX_IPC_FRAME_BYTES} bytes"
+                ),
+            };
+            serde_json::to_string(&err_resp).map_err(Into::into)
+        }
+    }
+}
+
+fn finish_runtime_scan(
+    state: &DaemonState,
+    source: &str,
+    result: Result<ScanReport>,
+) -> DaemonResponse {
+    let report = match result {
+        Ok(report) => report,
+        Err(err) => {
+            return DaemonResponse::Error {
+                message: err.to_string(),
+            };
+        }
+    };
+
+    {
+        let Ok(storage) = state.storage.lock() else {
+            return DaemonResponse::Error {
+                message: "daemon storage mutex poisoned".to_string(),
+            };
+        };
+        if let Err(err) = storage.audit_record(source, &report) {
+            return DaemonResponse::Error {
+                message: err.to_string(),
+            };
+        }
+    }
+
+    if requires_alert(report.decision) {
+        state.alerts.push(source, report.clone());
+    }
+    DaemonResponse::ScanResult(report)
 }
 
 fn dispatch_request(req: DaemonRequest, state: &DaemonState) -> DaemonResponse {
@@ -264,15 +425,22 @@ fn dispatch_request(req: DaemonRequest, state: &DaemonState) -> DaemonResponse {
             model_configured: state.model_configured,
         },
         DaemonRequest::ScanPath { path, deep, source } => {
-            let result = {
-                let Ok(storage) = state.storage.lock() else {
-                    return DaemonResponse::Error {
-                        message: "daemon storage mutex poisoned".to_string(),
-                    };
+            if source.chars().count() > MAX_SCAN_SOURCE_CHARS {
+                return DaemonResponse::Error {
+                    message: format!(
+                        "scan source exceeds maximum length of {MAX_SCAN_SOURCE_CHARS} characters"
+                    ),
                 };
-                state.pipeline.scan_path(&path, Some(&storage), &source, deep)
+            }
+            let storage = match Storage::open(&state.db_path) {
+                Ok(s) => s,
+                Err(err) => {
+                    return DaemonResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
             };
-            match result {
+            match state.pipeline.scan_path(&path, Some(&storage), &source, deep) {
                 Ok(report) => {
                     if requires_alert(report.decision) {
                         state.alerts.push(source, report.clone());
@@ -291,56 +459,22 @@ fn dispatch_request(req: DaemonRequest, state: &DaemonState) -> DaemonResponse {
             cwd,
         } => {
             let source = "hook_tool_call";
-            let result = {
-                let Ok(storage) = state.storage.lock() else {
-                    return DaemonResponse::Error {
-                        message: "daemon storage mutex poisoned".to_string(),
-                    };
-                };
-                state.pipeline.scan_tool_call(
-                    &agent,
-                    &tool_name,
-                    &args_json,
-                    cwd.as_deref(),
-                    Some(&storage),
-                    source,
-                )
-            };
-            match result {
-                Ok(report) => {
-                    if requires_alert(report.decision) {
-                        state.alerts.push(source, report.clone());
-                    }
-                    DaemonResponse::ScanResult(report)
-                }
-                Err(err) => DaemonResponse::Error {
-                    message: err.to_string(),
-                },
-            }
+            let result = state.pipeline.scan_tool_call(
+                &agent,
+                &tool_name,
+                &args_json,
+                cwd.as_deref(),
+                None,
+                source,
+            );
+            finish_runtime_scan(state, source, result)
         }
         DaemonRequest::EvaluateCommand { raw, cwd } => {
             let source = "hook_command";
-            let result = {
-                let Ok(storage) = state.storage.lock() else {
-                    return DaemonResponse::Error {
-                        message: "daemon storage mutex poisoned".to_string(),
-                    };
-                };
-                state
-                    .pipeline
-                    .scan_command(&raw, cwd.as_deref(), Some(&storage), source)
-            };
-            match result {
-                Ok(report) => {
-                    if requires_alert(report.decision) {
-                        state.alerts.push(source, report.clone());
-                    }
-                    DaemonResponse::ScanResult(report)
-                }
-                Err(err) => DaemonResponse::Error {
-                    message: err.to_string(),
-                },
-            }
+            let result = state
+                .pipeline
+                .scan_command(&raw, cwd.as_deref(), None, source);
+            finish_runtime_scan(state, source, result)
         }
         DaemonRequest::PendingAlerts => DaemonResponse::Alerts(state.alerts.list_pending()),
         DaemonRequest::ResolveAlert { alert_id, action } => {
@@ -359,61 +493,135 @@ fn dispatch_request(req: DaemonRequest, state: &DaemonState) -> DaemonResponse {
 }
 
 fn resolve_alert(state: &DaemonState, alert_id: u64, action: AlertAction) -> Result<()> {
-    let Some(alert) = state.alerts.take(alert_id) else {
+    let Some(alert) = state.alerts.peek(alert_id) else {
         bail!("pending alert {alert_id} not found");
     };
 
     match action {
-        AlertAction::AllowOnce => Ok(()),
+        AlertAction::AllowOnce => {}
         AlertAction::TrustCurrentHash => {
-            if let Some(sha) = &alert.report.sha256 {
-                let storage = state
-                    .storage
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("daemon storage mutex poisoned"))?;
-                storage.trust_set(
-                    Path::new(&alert.report.target),
-                    sha,
-                    "allow",
-                    "resolved via daemon",
-                )?;
-            }
-            Ok(())
+            let Some(sha) = alert.report.sha256.as_deref() else {
+                bail!("cannot trust alert {alert_id}: report has no SHA-256 hash");
+            };
+            let storage = state
+                .storage
+                .lock()
+                .map_err(|_| anyhow::anyhow!("daemon storage mutex poisoned"))?;
+            storage.trust_set(
+                Path::new(&alert.report.target),
+                sha,
+                "allow",
+                "resolved via daemon",
+            )?;
         }
         AlertAction::Quarantine => {
+            let Some(expected_sha) = alert.report.sha256.as_deref() else {
+                bail!("cannot quarantine alert {alert_id}: report has no SHA-256 hash");
+            };
             let target_path = Path::new(&alert.report.target);
-            let is_regular_file = alert.report.sha256.is_some()
-                && std::fs::symlink_metadata(target_path)
-                    .map(|m| !m.file_type().is_symlink() && m.is_file())
-                    .unwrap_or(false);
-            if is_regular_file {
-                let reason_json = serde_json::to_string(&serde_json::json!({
-                    "alert_id": alert.id,
-                    "source": alert.source,
-                    "findings": alert.report.findings,
-                }))?;
-                let storage = state
-                    .storage
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("daemon storage mutex poisoned"))?;
-                storage.quarantine_file(target_path, &state.quarantine_dir, &reason_json)?;
+            let meta = std::fs::symlink_metadata(target_path).with_context(|| {
+                format!(
+                    "cannot quarantine missing or inaccessible target: {}",
+                    target_path.display()
+                )
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!(
+                    "cannot quarantine non-regular file target: {}",
+                    target_path.display()
+                );
             }
-            Ok(())
+            let actual_sha =
+                hash_file_sha256(target_path, DEFAULT_MAX_FILE_BYTES.saturating_mul(50))?;
+            if actual_sha != expected_sha {
+                bail!(
+                    "cannot quarantine {}: file changed since alert (expected {expected_sha}, got {actual_sha})",
+                    target_path.display()
+                );
+            }
+            let reason_json = serde_json::to_string(&serde_json::json!({
+                "alert_id": alert.id,
+                "source": alert.source,
+                "findings": alert.report.findings,
+            }))?;
+            let storage = state
+                .storage
+                .lock()
+                .map_err(|_| anyhow::anyhow!("daemon storage mutex poisoned"))?;
+            storage.quarantine_file(target_path, &state.quarantine_dir, &reason_json)?;
         }
         AlertAction::Block => {
-            if let Some(sha) = &alert.report.sha256 {
-                let storage = state
-                    .storage
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("daemon storage mutex poisoned"))?;
-                storage.trust_set(
-                    Path::new(&alert.report.target),
-                    sha,
-                    "block",
-                    "blocked via daemon",
-                )?;
-            }
-            Ok(())
+            let Some(sha) = alert.report.sha256.as_deref() else {
+                bail!("cannot block alert {alert_id}: report has no SHA-256 hash");
+            };
+            let storage = state
+                .storage
+                .lock()
+                .map_err(|_| anyhow::anyhow!("daemon storage mutex poisoned"))?;
+            storage.trust_set(
+                Path::new(&alert.report.target),
+                sha,
+                "block",
+                "blocked via daemon",
+            )?;
         }
+    }
+
+    if state.alerts.remove(alert_id).is_none() {
+        bail!("pending alert {alert_id} not found");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::PendingAlert;
+    use aishield_core::{ModelStatus, Severity};
+
+    fn dummy_alert(id: u64, target_len: usize) -> PendingAlert {
+        PendingAlert {
+            id,
+            created_at: "2026-12-24T00:00:00Z".to_string(),
+            source: "test".to_string(),
+            report: ScanReport {
+                target: "x".repeat(target_len),
+                sha256: Some("abc".to_string()),
+                trusted_cache_hit: false,
+                layer0_severity: Severity::High,
+                final_severity: Severity::High,
+                decision: Decision::AskUser,
+                model_status: ModelStatus::Skipped,
+                model_judgment: None,
+                findings: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn serialize_response_bounded_trims_oldest_alerts_and_errors_on_oversized_non_alert() {
+        // 3 alerts of ~400 KB each (~1.2 MB total > 1 MiB); keeping the newest 2 fits.
+        let alerts = vec![
+            dummy_alert(1, 400 * 1024),
+            dummy_alert(2, 400 * 1024),
+            dummy_alert(3, 400 * 1024),
+        ];
+        let json = serialize_response_bounded(DaemonResponse::Alerts(alerts)).unwrap();
+        assert!(json.len() <= MAX_IPC_FRAME_BYTES);
+        let decoded: DaemonResponse = serde_json::from_str(&json).unwrap();
+        match decoded {
+            DaemonResponse::Alerts(kept) => {
+                let ids: Vec<u64> = kept.iter().map(|a| a.id).collect();
+                assert_eq!(ids, vec![2, 3]);
+            }
+            other => panic!("expected Alerts, got {other:?}"),
+        }
+
+        // Oversized non-alert response converts to DaemonResponse::Error instead of failing write_frame.
+        let oversized_scan = DaemonResponse::ScanResult(dummy_alert(1, MAX_IPC_FRAME_BYTES + 100).report);
+        let err_json = serialize_response_bounded(oversized_scan).unwrap();
+        assert!(err_json.len() <= MAX_IPC_FRAME_BYTES);
+        let err_decoded: DaemonResponse = serde_json::from_str(&err_json).unwrap();
+        assert!(matches!(err_decoded, DaemonResponse::Error { .. }));
     }
 }

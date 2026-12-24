@@ -59,11 +59,22 @@ impl AlertQueue {
         guard.items.iter().cloned().collect()
     }
 
+    /// Returns a cloned snapshot of the pending alert matching `alert_id` without removing it.
+    pub fn peek(&self, alert_id: u64) -> Option<PendingAlert> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.items.iter().find(|a| a.id == alert_id).cloned()
+    }
+
     /// Removes and returns the pending alert matching `alert_id`, if present.
-    pub fn take(&self, alert_id: u64) -> Option<PendingAlert> {
+    pub fn remove(&self, alert_id: u64) -> Option<PendingAlert> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let pos = guard.items.iter().position(|a| a.id == alert_id)?;
         guard.items.remove(pos)
+    }
+
+    /// Removes and returns the pending alert matching `alert_id`, if present.
+    pub fn take(&self, alert_id: u64) -> Option<PendingAlert> {
+        self.remove(alert_id)
     }
 }
 
@@ -105,9 +116,11 @@ mod tests {
         let ids: Vec<u64> = pending.iter().map(|a| a.id).collect();
         assert_eq!(ids, vec![2, 3, 4]);
 
-        let taken = queue.take(3).unwrap();
+        assert_eq!(queue.peek(3).unwrap().report.target, "t3");
+        let taken = queue.remove(3).unwrap();
         assert_eq!(taken.report.target, "t3");
-        assert!(queue.take(3).is_none());
+        assert!(queue.peek(3).is_none());
+        assert!(queue.remove(3).is_none());
 
         let remaining_ids: Vec<u64> = queue.list_pending().iter().map(|a| a.id).collect();
         assert_eq!(remaining_ids, vec![2, 4]);
