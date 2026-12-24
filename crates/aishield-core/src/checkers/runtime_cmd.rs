@@ -23,7 +23,7 @@ fn cmd_rules() -> &'static [CmdRule] {
                 severity: Severity::Critical,
                 category: "self_protection",
                 title: "Command attempts to tamper with aishield state or quarantine vault",
-                pattern: Regex::new(r"(?i)(aishield\.db|aishield/quarantine|aishield\\quarantine)").unwrap(),
+                pattern: Regex::new(r"(?i)(aishield\.db|aishield/quarantine|aishield\\+quarantine)").unwrap(),
                 recommendation: "Block unauthorized modification of aishield trust or quarantine storage.",
             },
             CmdRule {
@@ -50,7 +50,10 @@ impl Checker for RuntimeCommandChecker {
     }
 
     fn supports(&self, target: &ScanTarget) -> bool {
-        matches!(target, ScanTarget::ToolCall { .. } | ScanTarget::Command { .. })
+        matches!(
+            target,
+            ScanTarget::ToolCall { .. } | ScanTarget::Command { .. }
+        )
     }
 
     fn inspect(&self, target: &ScanTarget, _ctx: &InspectContext) -> Result<Vec<Finding>> {
@@ -87,7 +90,9 @@ impl Checker for RuntimeCommandChecker {
                 title: "Command accesses Windows drive paths via WSL".into(),
                 location: None,
                 evidence: snippet.clone(),
-                recommendation: "Confirm you intentionally granted this agent access to Windows host files.".into(),
+                recommendation:
+                    "Confirm you intentionally granted this agent access to Windows host files."
+                        .into(),
             });
         }
 
@@ -146,6 +151,25 @@ mod tests {
                 "expected RC001 for: {raw}"
             );
         }
+    }
+
+    #[test]
+    fn blocks_tampering_with_quarantine_json_escaped_windows_path_on_tool_call() {
+        let tool = ScanTarget::ToolCall {
+            agent: "claude".into(),
+            tool_name: "powershell".into(),
+            args_json: r#"{"path":"C:\\Users\\alice\\AppData\\Local\\aishield\\quarantine\\item"}"#
+                .into(),
+            cwd: None,
+        };
+        let hits = RuntimeCommandChecker
+            .inspect(&tool, &InspectContext::default())
+            .unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.rule_id == "RC001" && h.severity == Severity::Critical),
+            "expected RC001 for JSON-escaped Windows quarantine path"
+        );
     }
 
     #[test]

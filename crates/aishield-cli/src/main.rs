@@ -210,11 +210,17 @@ fn execute_command(cli: Cli, paths_override: Option<&AppPaths>) -> Result<(i32, 
                     }
                 }
                 TrustAction::Allow { path, note } => {
-                    let sha = if path.is_dir() {
+                    let meta = std::fs::symlink_metadata(&path)?;
+                    if meta.file_type().is_symlink() {
+                        anyhow::bail!("refusing to trust symlink: {}", path.display());
+                    }
+                    let sha = if meta.is_dir() {
                         hash_directory_sha256(&path, DEFAULT_MAX_DIR_DEPTH, DEFAULT_MAX_FILE_BYTES)?
                             .0
-                    } else {
+                    } else if meta.is_file() {
                         hash_file_sha256(&path, DEFAULT_MAX_FILE_BYTES)?
+                    } else {
+                        anyhow::bail!("refusing to trust non-regular file: {}", path.display());
                     };
                     store.trust_set(&path, &sha, "allow", &note)?;
                     output.push_str(&format!(
@@ -304,10 +310,19 @@ fn execute_command(cli: Cli, paths_override: Option<&AppPaths>) -> Result<(i32, 
     }
 }
 
+fn write_output(writer: &mut impl std::io::Write, output: &str) -> Result<()> {
+    writer.write_all(output.as_bytes())?;
+    writer.flush()?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let (exit_code, output) = execute_command(cli, None)?;
-    print!("{output}");
+    {
+        let mut out = std::io::stdout().lock();
+        write_output(&mut out, &output)?;
+    }
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
@@ -507,5 +522,48 @@ mod tests {
         .unwrap();
         let err = execute_command(cli, None).unwrap_err();
         assert!(err.to_string().contains("loopback"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_allow_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = temp_app_paths(tmp.path());
+        let real_file = tmp.path().join("real.txt");
+        fs::write(&real_file, "hello").unwrap();
+        let link_file = tmp.path().join("link.txt");
+        symlink(&real_file, &link_file).unwrap();
+
+        let cli = Cli::try_parse_from(["aishield", "trust", "allow", link_file.to_str().unwrap()])
+            .unwrap();
+        let err = execute_command(cli, Some(&paths)).unwrap_err();
+        assert!(err.to_string().contains("symlink"));
+    }
+
+    #[test]
+    fn write_output_writes_and_flushes_stdout_buffer() {
+        struct FlushRecorder {
+            buf: Vec<u8>,
+            flushed: bool,
+        }
+        impl std::io::Write for FlushRecorder {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushed = true;
+                Ok(())
+            }
+        }
+
+        let mut rec = FlushRecorder {
+            buf: Vec::new(),
+            flushed: false,
+        };
+        write_output(&mut rec, "scan report\n").unwrap();
+        assert!(rec.flushed);
+        assert_eq!(rec.buf, b"scan report\n");
     }
 }

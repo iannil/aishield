@@ -95,7 +95,7 @@ impl ScannerPipeline {
                 text_buf,
                 has_inst,
             )
-        } else {
+        } else if meta.is_file() {
             let content_hash = hash_file_sha256(path, self.ctx.max_file_bytes)?;
             let inst = is_agent_instruction_file(path);
             let text_buf = if inst || deep {
@@ -113,6 +113,8 @@ impl ScannerPipeline {
                 text_buf,
                 inst,
             )
+        } else {
+            bail!("refusing to scan non-regular file: {}", path.display());
         };
 
         if let Some(store) = storage {
@@ -265,6 +267,22 @@ mod tests {
         let pipe = ScannerPipeline::default_mvp(None);
         let err = pipe.scan_path(&link_dir, None, "test", false).unwrap_err();
         assert!(err.to_string().contains("symlink"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanner_refuses_fifo_non_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success());
+
+        let pipe = ScannerPipeline::default_mvp(None);
+        let err = pipe.scan_path(&fifo, None, "test", false).unwrap_err();
+        assert!(err.to_string().contains("non-regular file"));
     }
 
     #[test]

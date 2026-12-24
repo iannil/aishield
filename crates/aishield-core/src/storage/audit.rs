@@ -55,7 +55,8 @@ impl Storage {
             "SELECT id, timestamp, source, target_path, sha256, layer0_severity, final_severity, model_status, decision, findings_json
              FROM audit_events ORDER BY id DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let clamped_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![clamped_limit], |row| {
             Ok(AuditRecord {
                 id: row.get(0)?,
                 timestamp: row.get(1)?,
@@ -144,5 +145,32 @@ mod tests {
         assert_eq!(data_rows.len(), 1);
         assert!(data_rows[0].contains("src\\|1\\`x y"));
         assert!(data_rows[0].contains("`/tmp/evil\\|name\\`here injected`"));
+    }
+
+    #[test]
+    fn audit_recent_clamps_large_limit_without_wrapping_negative() {
+        let store = Storage::open_in_memory().unwrap();
+        for name in ["/tmp/one.md", "/tmp/two.md"] {
+            let report = ScanReport {
+                target: name.into(),
+                sha256: Some("deadbeef".into()),
+                trusted_cache_hit: false,
+                layer0_severity: Severity::Low,
+                final_severity: Severity::Low,
+                decision: Decision::Allow,
+                model_status: ModelStatus::Skipped,
+                model_judgment: None,
+                findings: vec![],
+            };
+            store.audit_record("test", &report).unwrap();
+        }
+
+        assert_eq!(store.audit_recent(0).unwrap().len(), 0);
+        let one = store.audit_recent(1).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].target_path, "/tmp/two.md");
+
+        let max = store.audit_recent(usize::MAX).unwrap();
+        assert_eq!(max.len(), 2);
     }
 }

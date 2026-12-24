@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -17,10 +17,18 @@ pub fn hash_file_sha256(path: &Path, max_bytes: u64) -> Result<String> {
     let mut limited = file.take(max_bytes.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
     loop {
         let n = limited.read(&mut buf)?;
         if n == 0 {
             break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            bail!(
+                "file exceeds max hash size ({max_bytes} bytes): {}",
+                path.display()
+            );
         }
         hasher.update(&buf[..n]);
     }
@@ -66,8 +74,23 @@ pub fn hash_directory_sha256(
             .unwrap_or(entry.path())
             .to_string_lossy()
             .replace('\\', "/");
-        if let Ok(h) = hash_file_sha256(entry.path(), max_file_bytes) {
-            entries.insert(rel, h);
+        if let Ok(meta) = entry.metadata() {
+            if meta.len() > max_file_bytes {
+                entries.insert(rel, format!("oversized:{}", meta.len()));
+                continue;
+            }
+        }
+        match hash_file_sha256(entry.path(), max_file_bytes) {
+            Ok(h) => {
+                entries.insert(rel, h);
+            }
+            Err(_) => {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.len() > max_file_bytes {
+                        entries.insert(rel, format!("oversized:{}", meta.len()));
+                    }
+                }
+            }
         }
     }
 
@@ -108,5 +131,26 @@ mod tests {
         let big = dir.path().join("big.txt");
         fs::write(&big, "abcdefgh").unwrap();
         assert!(read_text_bounded(&big, 4).unwrap().is_none());
+    }
+
+    #[test]
+    fn hash_file_rejects_oversized_and_dir_hash_tracks_oversized_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let exact = dir.path().join("exact.txt");
+        fs::write(&exact, b"1234").unwrap();
+        assert!(hash_file_sha256(&exact, 4).is_ok());
+
+        let over = dir.path().join("over.txt");
+        fs::write(&over, b"12345").unwrap();
+        let err = hash_file_sha256(&over, 4).unwrap_err();
+        assert!(err.to_string().contains("exceeds max hash size"));
+
+        let (h1, c1) = hash_directory_sha256(dir.path(), 4, 4).unwrap();
+        assert_eq!(c1, 2);
+
+        fs::write(&over, b"123456").unwrap();
+        let (h2, c2) = hash_directory_sha256(dir.path(), 4, 4).unwrap();
+        assert_eq!(c2, 2);
+        assert_ne!(h1, h2);
     }
 }
