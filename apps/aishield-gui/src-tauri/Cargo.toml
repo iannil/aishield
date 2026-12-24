@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "aishield-gui"
+version = "0.1.0"
+edition = "2021"
+description = "Tauri 2 desktop tray & local security console for aishield"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+aishield-core = { path = "../../../crates/aishield-core" }
+aishield-daemon = { path = "../../../crates/aishield-daemon" }
+aishield-platform = { path = "../../../crates/aishield-platform" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
