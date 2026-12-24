@@ -5,14 +5,15 @@ use aishield_core::hooks::claude_code::{
 };
 use aishield_core::hooks::git::{install_git_hooks, uninstall_git_hooks};
 use aishield_core::llm::{
-    validate_endpoint, LlmConfig, LocalModelJudge, OpenAiCompatProvider, DEFAULT_OLLAMA_URL,
-    DEFAULT_TIMEOUT_SECS,
+    load_and_validate_manifest, validate_endpoint, verify_file_sha256, LlmConfig, LocalModelJudge,
+    OpenAiCompatProvider, DEFAULT_OLLAMA_URL, DEFAULT_TIMEOUT_SECS,
 };
 use aishield_core::{
     Decision, ScanReport, ScannerPipeline, Storage, DEFAULT_MAX_DIR_DEPTH, DEFAULT_MAX_FILE_BYTES,
 };
 use aishield_daemon::{
-    send_request, start_daemon, DaemonConfig, DaemonRequest, DaemonResponse,
+    send_request, start_daemon, DaemonConfig, DaemonRequest, DaemonResponse, ManagedLlmState,
+    ManagedLlmStatus,
 };
 use aishield_platform::{
     agent_watch_dirs, default_app_paths, default_ipc_endpoint, AppPaths, IpcEndpoint,
@@ -126,6 +127,17 @@ enum ModelAction {
         llm_url: String,
         #[arg(long)]
         allow_non_loopback: bool,
+    },
+    /// Query managed local model status from the running daemon
+    Status,
+    /// Verify a downloaded model or server binary against a pinned manifest SHA-256 offline
+    Verify {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        entry: String,
+        #[arg(long)]
+        file: PathBuf,
     },
 }
 
@@ -352,6 +364,24 @@ fn run_claude_code_hook<R: Read>(
     }
 }
 
+fn format_managed_model_status(status: &ManagedLlmStatus) -> String {
+    let state_str = match status.state {
+        ManagedLlmState::Unconfigured => "unconfigured",
+        ManagedLlmState::Stopped => "stopped",
+        ManagedLlmState::Running => "running",
+        ManagedLlmState::Error => "error",
+    };
+    let endpoint_str = status.endpoint.as_deref().unwrap_or("-");
+    let pid_str = status
+        .pid
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    format!(
+        "Managed model state={state_str} endpoint={endpoint_str} pid={pid_str} server_ready={} model_ready={} idle_timeout_secs={}\n",
+        status.server_ready, status.model_ready, status.idle_timeout_secs
+    )
+}
+
 fn format_scan_report(report: &ScanReport, json: bool) -> Result<String> {
     if json {
         return Ok(format!("{}\n", serde_json::to_string_pretty(report)?));
@@ -553,6 +583,54 @@ fn execute_command_with(
                 }
                 Ok((0, output))
             }
+            ModelAction::Status => {
+                let endpoint = resolve_endpoint(endpoint_override, paths_override)?;
+                match send_request(&endpoint, &DaemonRequest::ManagedModelStatus, DAEMON_IPC_TIMEOUT)
+                {
+                    Ok(DaemonResponse::ManagedModel(status)) => {
+                        Ok((0, format_managed_model_status(&status)))
+                    }
+                    Ok(DaemonResponse::Error { message }) => {
+                        Ok((1, format!("Daemon error ({endpoint}): {message}\n")))
+                    }
+                    Ok(other) => Ok((
+                        1,
+                        format!("Unexpected daemon response ({endpoint}): {other:?}\n"),
+                    )),
+                    Err(err) => Ok((
+                        1,
+                        format!("Daemon is not running ({endpoint}): {err}\n"),
+                    )),
+                }
+            }
+            ModelAction::Verify {
+                manifest,
+                entry,
+                file,
+            } => {
+                let loaded = load_and_validate_manifest(&manifest)?;
+                let artifact = loaded
+                    .artifacts
+                    .iter()
+                    .find(|item| item.id == entry)
+                    .with_context(|| {
+                        format!(
+                            "manifest {} has no artifact entry with id '{}'",
+                            manifest.display(),
+                            entry
+                        )
+                    })?;
+                let actual_sha256 = verify_file_sha256(&file, &artifact.sha256, artifact.max_bytes)?;
+                Ok((
+                    0,
+                    format!(
+                        "Verified {} against '{}' (sha256={})\n",
+                        file.display(),
+                        artifact.id,
+                        actual_sha256
+                    ),
+                ))
+            }
         },
         Commands::Daemon { action } => match action {
             DaemonAction::Start {
@@ -587,6 +665,7 @@ fn execute_command_with(
                     quarantine_dir: paths.quarantine_dir,
                     watch_dirs,
                     judge_config,
+                    managed_llm: None,
                 })?;
                 eprintln!("aishield daemon listening on {endpoint}");
                 handle.wait()?;
@@ -777,6 +856,19 @@ mod tests {
             _ => panic!("expected model probe command"),
         }
 
+        assert!(Cli::try_parse_from(["aishield", "model", "status"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "aishield",
+            "model",
+            "verify",
+            "--manifest",
+            "manifest.json",
+            "--entry",
+            "qwen2.5-3b",
+            "--file",
+            "model.gguf",
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["aishield", "trust", "list"]).is_ok());
         assert!(Cli::try_parse_from(["aishield", "trust", "allow", "foo", "--note", "ok"]).is_ok());
         assert!(Cli::try_parse_from(["aishield", "trust", "revoke", "1"]).is_ok());
@@ -1085,6 +1177,7 @@ mod tests {
             quarantine_dir: paths.quarantine_dir.clone(),
             watch_dirs: Vec::new(),
             judge_config: None,
+            managed_llm: None,
         })
         .unwrap();
 
@@ -1315,5 +1408,102 @@ mod tests {
             "{}",
             out.permission_decision_reason
         );
+    }
+
+    #[test]
+    fn model_verify_checks_manifest_sha256_offline() {
+        use aishield_core::hash::sha256_bytes;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let artifact_path = tmp.path().join("model.gguf");
+        let payload = b"gguf-test-weights";
+        fs::write(&artifact_path, payload).unwrap();
+        let expected_sha = sha256_bytes(payload);
+
+        let manifest_path = tmp.path().join("manifest.json");
+        let manifest_json = serde_json::json!({
+            "version": 1,
+            "artifacts": [
+                {
+                    "id": "qwen2.5-3b-q4",
+                    "label": "Qwen 2.5 3B Q4",
+                    "os": "macos",
+                    "arch": "aarch64",
+                    "url": "https://example.invalid/model.gguf",
+                    "sha256": expected_sha,
+                    "max_bytes": 1024,
+                    "kind": "model_weights"
+                }
+            ]
+        });
+        fs::write(&manifest_path, manifest_json.to_string()).unwrap();
+
+        let ok_cli = Cli::try_parse_from([
+            "aishield",
+            "model",
+            "verify",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--entry",
+            "qwen2.5-3b-q4",
+            "--file",
+            artifact_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let (code, out) = execute_command(ok_cli, None).unwrap();
+        assert_eq!(code, 0);
+        assert!(out.contains("Verified "), "{out}");
+        assert!(out.contains(&expected_sha), "{out}");
+
+        // Missing entry fails cleanly.
+        let missing_cli = Cli::try_parse_from([
+            "aishield",
+            "model",
+            "verify",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--entry",
+            "nonexistent",
+            "--file",
+            artifact_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let err_missing = execute_command(missing_cli, None).unwrap_err();
+        assert!(err_missing.to_string().contains("no artifact entry"), "{err_missing}");
+
+        // Tampered file fails SHA-256 verification.
+        fs::write(&artifact_path, b"tampered-weights").unwrap();
+        let bad_cli = Cli::try_parse_from([
+            "aishield",
+            "model",
+            "verify",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--entry",
+            "qwen2.5-3b-q4",
+            "--file",
+            artifact_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let err_bad = execute_command(bad_cli, None).unwrap_err();
+        assert!(err_bad.to_string().contains("SHA-256 mismatch"), "{err_bad}");
+    }
+
+    #[test]
+    fn model_status_reports_offline_and_formats_live_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = temp_app_paths(tmp.path());
+        let endpoint = temp_ipc_endpoint(tmp.path());
+
+        let offline_cli = Cli::try_parse_from(["aishield", "model", "status"]).unwrap();
+        let (code, out) =
+            execute_command_with(offline_cli, Some(&paths), Some(&endpoint), None).unwrap();
+        assert_eq!(code, 1);
+        assert!(out.contains("not running"), "{out}");
+
+        let formatted = format_managed_model_status(&ManagedLlmStatus::unconfigured());
+        assert!(formatted.contains("state=unconfigured"), "{formatted}");
+        assert!(formatted.contains("server_ready=false"), "{formatted}");
+        assert!(formatted.contains("model_ready=false"), "{formatted}");
     }
 }

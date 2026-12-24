@@ -1,4 +1,5 @@
 use crate::alerts::AlertQueue;
+use crate::managed_llm::{ManagedLlmConfig, ManagedLlmStatus, ManagedLlmSupervisor};
 use crate::protocol::{AlertAction, DaemonRequest, DaemonResponse};
 use crate::watcher::{start_watcher, WatcherHandle, DEFAULT_DEBOUNCE};
 use aishield_core::llm::{LlmConfig, LocalModelJudge, OpenAiCompatProvider};
@@ -11,15 +12,19 @@ use anyhow::{bail, Context, Result};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WAKE_TIMEOUT: Duration = Duration::from_millis(100);
 const ACCEPT_ERROR_RETRY_DELAY: Duration = Duration::from_millis(20);
 const MAX_ACTIVE_WORKERS: usize = 32;
 const MAX_SCAN_SOURCE_CHARS: usize = 128;
+const MAX_AUDIT_LIST_LIMIT: usize = 500;
+const MIN_REAP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_REAP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Configuration used to start a local `aishield-daemon` instance.
 #[derive(Debug, Clone)]
@@ -29,6 +34,7 @@ pub struct DaemonConfig {
     pub quarantine_dir: PathBuf,
     pub watch_dirs: Vec<PathBuf>,
     pub judge_config: Option<LlmConfig>,
+    pub managed_llm: Option<ManagedLlmConfig>,
 }
 
 /// Handle to a running `aishield-daemon` IPC server.
@@ -39,6 +45,9 @@ pub struct DaemonHandle {
     accept_error: Arc<Mutex<Option<String>>>,
     watcher: Option<WatcherHandle>,
     accept_thread: Option<JoinHandle<()>>,
+    reaper_stop: Option<SyncSender<()>>,
+    reaper_thread: Option<JoinHandle<()>>,
+    managed_llm: Option<Arc<ManagedLlmSupervisor>>,
 }
 
 impl DaemonHandle {
@@ -47,14 +56,20 @@ impl DaemonHandle {
         &self.endpoint
     }
 
-    /// Signals the daemon accept loop and filesystem watcher to stop.
+    /// Signals the daemon accept loop, filesystem watcher, and managed model to stop.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         if let Some(watcher) = &self.watcher {
             watcher.stop();
         }
+        if let Some(tx) = &self.reaper_stop {
+            let _ = tx.try_send(());
+        }
         if !self.accept_exited.load(Ordering::SeqCst) {
             wake_accept_loop(&self.endpoint);
+        }
+        if let Some(managed) = &self.managed_llm {
+            let _ = managed.stop();
         }
     }
 
@@ -69,6 +84,14 @@ impl DaemonHandle {
                 .join()
                 .map_err(|_| anyhow::anyhow!("daemon accept thread panicked"))?;
         }
+        if let Some(handle) = self.reaper_thread.take() {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("daemon managed-llm reaper thread panicked"))?;
+        }
+        if let Some(managed) = &self.managed_llm {
+            let _ = managed.stop();
+        }
         Ok(())
     }
 
@@ -81,9 +104,20 @@ impl DaemonHandle {
                 .map_err(|_| anyhow::anyhow!("daemon accept thread panicked"))?;
         }
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(tx) = &self.reaper_stop {
+            let _ = tx.try_send(());
+        }
         if let Some(watcher) = self.watcher.take() {
             watcher.stop();
             watcher.join()?;
+        }
+        if let Some(handle) = self.reaper_thread.take() {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("daemon managed-llm reaper thread panicked"))?;
+        }
+        if let Some(managed) = &self.managed_llm {
+            let _ = managed.stop();
         }
         if let Some(err) = self
             .accept_error
@@ -106,6 +140,12 @@ impl Drop for DaemonHandle {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.reaper_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(managed) = &self.managed_llm {
+            let _ = managed.stop();
+        }
     }
 }
 
@@ -117,6 +157,7 @@ struct DaemonState {
     alerts: AlertQueue,
     quarantine_dir: PathBuf,
     model_configured: bool,
+    managed_llm: Option<Arc<ManagedLlmSupervisor>>,
     shutdown: Arc<AtomicBool>,
     accept_exited: Arc<AtomicBool>,
     accept_error: Arc<Mutex<Option<String>>>,
@@ -228,6 +269,10 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
     let storage = Storage::open(&config.db_path)
         .with_context(|| format!("failed to open daemon storage at {}", config.db_path.display()))?;
     let (pipeline, model_configured) = build_pipeline(config.judge_config)?;
+    let managed_idle_timeout = config.managed_llm.as_ref().map(|c| c.idle_timeout);
+    let managed_llm = config
+        .managed_llm
+        .map(|cfg| Arc::new(ManagedLlmSupervisor::new(cfg)));
 
     let server = IpcServer::bind(&config.endpoint).with_context(|| {
         format!(
@@ -248,6 +293,7 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
         alerts: AlertQueue::new(),
         quarantine_dir: config.quarantine_dir,
         model_configured,
+        managed_llm: managed_llm.clone(),
         shutdown: Arc::clone(&shutdown),
         accept_exited: Arc::clone(&accept_exited),
         accept_error: Arc::clone(&accept_error),
@@ -281,6 +327,33 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
             })
             .context("failed to start daemon filesystem watcher")?,
         )
+    };
+
+    let (reaper_stop, reaper_thread) = if let Some(managed) = managed_llm.clone() {
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let reaper_shutdown = Arc::clone(&shutdown);
+        let poll_interval = managed_idle_timeout
+            .unwrap_or(MAX_REAP_POLL_INTERVAL)
+            .clamp(MIN_REAP_POLL_INTERVAL, MAX_REAP_POLL_INTERVAL);
+        let handle = std::thread::Builder::new()
+            .name("aishield-daemon-managed-reaper".to_string())
+            .spawn(move || {
+                while !reaper_shutdown.load(Ordering::SeqCst) {
+                    match rx.recv_timeout(poll_interval) {
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {
+                            if reaper_shutdown.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            let _ = managed.reap_if_idle(Instant::now());
+                        }
+                    }
+                }
+            })
+            .context("failed to spawn daemon managed-llm reaper thread")?;
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
     };
 
     let accept_state = Arc::clone(&state);
@@ -353,6 +426,9 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
         accept_error,
         watcher,
         accept_thread: Some(accept_thread),
+        reaper_stop,
+        reaper_thread,
+        managed_llm,
     })
 }
 
@@ -419,33 +495,88 @@ fn handle_client(mut stream: IpcStream, state: Arc<DaemonState>) {
     }
 }
 
+fn serialize_list_bounded<T: Clone>(
+    items: Vec<T>,
+    keep_suffix: bool,
+    wrap: fn(Vec<T>) -> DaemonResponse,
+    extract: fn(DaemonResponse) -> Vec<T>,
+) -> Result<String> {
+    let full = wrap(items);
+    let json = serde_json::to_string(&full)?;
+    if json.len() <= MAX_IPC_FRAME_BYTES {
+        return Ok(json);
+    }
+
+    let items = extract(full);
+    if keep_suffix {
+        // Drop oldest items from the front (retaining the newest suffix) until it fits.
+        let mut lo = 1usize;
+        let mut hi = items.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let candidate = wrap(items[mid..].to_vec());
+            if serde_json::to_string(&candidate)?.len() <= MAX_IPC_FRAME_BYTES {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        serde_json::to_string(&wrap(items[lo..].to_vec())).map_err(Into::into)
+    } else {
+        // Storage queries return newest-first (ORDER BY id DESC): keep the newest prefix.
+        let mut lo = 0usize;
+        let mut hi = items.len().saturating_sub(1);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let candidate = wrap(items[..mid].to_vec());
+            if serde_json::to_string(&candidate)?.len() <= MAX_IPC_FRAME_BYTES {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        serde_json::to_string(&wrap(items[..lo].to_vec())).map_err(Into::into)
+    }
+}
+
 fn serialize_response_bounded(response: DaemonResponse) -> Result<String> {
     match response {
-        DaemonResponse::Alerts(alerts) => {
-            let full = DaemonResponse::Alerts(alerts);
-            let json = serde_json::to_string(&full)?;
-            if json.len() <= MAX_IPC_FRAME_BYTES {
-                return Ok(json);
-            }
-            let DaemonResponse::Alerts(alerts) = full else {
-                unreachable!();
-            };
-            // Drop oldest alerts from the front (retaining the newest suffix) until it fits.
-            let mut lo = 1usize;
-            let mut hi = alerts.len();
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let candidate = DaemonResponse::Alerts(alerts[mid..].to_vec());
-                let candidate_json = serde_json::to_string(&candidate)?;
-                if candidate_json.len() <= MAX_IPC_FRAME_BYTES {
-                    hi = mid;
-                } else {
-                    lo = mid + 1;
-                }
-            }
-            let trimmed = DaemonResponse::Alerts(alerts[lo..].to_vec());
-            serde_json::to_string(&trimmed).map_err(Into::into)
-        }
+        DaemonResponse::Alerts(alerts) => serialize_list_bounded(
+            alerts,
+            true,
+            DaemonResponse::Alerts,
+            |resp| match resp {
+                DaemonResponse::Alerts(v) => v,
+                _ => unreachable!(),
+            },
+        ),
+        DaemonResponse::QuarantineItems(items) => serialize_list_bounded(
+            items,
+            false,
+            DaemonResponse::QuarantineItems,
+            |resp| match resp {
+                DaemonResponse::QuarantineItems(v) => v,
+                _ => unreachable!(),
+            },
+        ),
+        DaemonResponse::TrustEntries(entries) => serialize_list_bounded(
+            entries,
+            false,
+            DaemonResponse::TrustEntries,
+            |resp| match resp {
+                DaemonResponse::TrustEntries(v) => v,
+                _ => unreachable!(),
+            },
+        ),
+        DaemonResponse::AuditRecords(records) => serialize_list_bounded(
+            records,
+            false,
+            DaemonResponse::AuditRecords,
+            |resp| match resp {
+                DaemonResponse::AuditRecords(v) => v,
+                _ => unreachable!(),
+            },
+        ),
         other => {
             let json = serde_json::to_string(&other)?;
             if json.len() <= MAX_IPC_FRAME_BYTES {
@@ -492,6 +623,23 @@ fn finish_runtime_scan(
         state.alerts.push(source, report.clone());
     }
     DaemonResponse::ScanResult(report)
+}
+
+fn with_storage_response<F>(state: &DaemonState, op: F) -> DaemonResponse
+where
+    F: FnOnce(&Storage) -> Result<DaemonResponse>,
+{
+    let Ok(storage) = state.storage.lock() else {
+        return DaemonResponse::Error {
+            message: "daemon storage mutex poisoned".to_string(),
+        };
+    };
+    match op(&storage) {
+        Ok(resp) => resp,
+        Err(err) => DaemonResponse::Error {
+            message: err.to_string(),
+        },
+    }
 }
 
 fn dispatch_request(req: DaemonRequest, state: &DaemonState) -> DaemonResponse {
@@ -556,6 +704,89 @@ fn dispatch_request(req: DaemonRequest, state: &DaemonState) -> DaemonResponse {
         DaemonRequest::ResolveAlert { alert_id, action } => {
             match resolve_alert(state, alert_id, action) {
                 Ok(()) => DaemonResponse::Resolved { alert_id, action },
+                Err(err) => DaemonResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        DaemonRequest::ListQuarantine => with_storage_response(state, |storage| {
+            Ok(DaemonResponse::QuarantineItems(storage.quarantine_list()?))
+        }),
+        DaemonRequest::RestoreQuarantine { id } => with_storage_response(state, |storage| {
+            let path = storage.quarantine_restore(id)?;
+            Ok(DaemonResponse::Restored {
+                id,
+                path: path.to_string_lossy().into_owned(),
+            })
+        }),
+        DaemonRequest::ListTrust => with_storage_response(state, |storage| {
+            Ok(DaemonResponse::TrustEntries(storage.trust_list()?))
+        }),
+        DaemonRequest::RevokeTrust { id } => with_storage_response(state, |storage| {
+            if storage.trust_revoke(id)? {
+                Ok(DaemonResponse::Ack)
+            } else {
+                Ok(DaemonResponse::Error {
+                    message: format!("trust entry {id} not found"),
+                })
+            }
+        }),
+        DaemonRequest::ListAudit { limit } => {
+            let bounded_limit = limit.clamp(1, MAX_AUDIT_LIST_LIMIT);
+            with_storage_response(state, |storage| {
+                Ok(DaemonResponse::AuditRecords(
+                    storage.audit_recent(bounded_limit)?,
+                ))
+            })
+        }
+        DaemonRequest::ManagedModelStatus => match &state.managed_llm {
+            Some(managed) => {
+                let _ = managed.reap_if_idle(Instant::now());
+                DaemonResponse::ManagedModel(managed.status())
+            }
+            None => DaemonResponse::ManagedModel(ManagedLlmStatus::unconfigured()),
+        },
+        DaemonRequest::StartManagedModel => match &state.managed_llm {
+            Some(managed) => match managed.ensure_started() {
+                Ok(status) => DaemonResponse::ManagedModel(status),
+                Err(err) => DaemonResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+            None => DaemonResponse::Error {
+                message: "managed local model is not configured".to_string(),
+            },
+        },
+        DaemonRequest::StopManagedModel => match &state.managed_llm {
+            Some(managed) => match managed.stop() {
+                Ok(status) => DaemonResponse::ManagedModel(status),
+                Err(err) => DaemonResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+            None => DaemonResponse::Error {
+                message: "managed local model is not configured".to_string(),
+            },
+        },
+        DaemonRequest::ProbeLocalModels { llm_url } => {
+            let provider = match OpenAiCompatProvider::new(LlmConfig {
+                base_url: llm_url.clone(),
+                model: String::new(),
+                timeout_secs: 5,
+                allow_non_loopback: false,
+            }) {
+                Ok(p) => p,
+                Err(err) => {
+                    return DaemonResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            };
+            match provider.probe_models() {
+                Ok(models) => DaemonResponse::LocalModels {
+                    endpoint: llm_url,
+                    models,
+                },
                 Err(err) => DaemonResponse::Error {
                     message: err.to_string(),
                 },
@@ -684,5 +915,82 @@ mod tests {
         assert!(err_json.len() <= MAX_IPC_FRAME_BYTES);
         let err_decoded: DaemonResponse = serde_json::from_str(&err_json).unwrap();
         assert!(matches!(err_decoded, DaemonResponse::Error { .. }));
+    }
+
+    #[test]
+    fn serialize_response_bounded_trims_storage_lists_keeping_newest_prefix() {
+        use aishield_core::storage::{AuditRecord, QuarantineItem, TrustEntry};
+
+        let pad = "p".repeat(400 * 1024);
+
+        // Storage queries are newest-first (ORDER BY id DESC: [3, 2, 1]).
+        let quarantine = vec![3, 2, 1]
+            .into_iter()
+            .map(|id| QuarantineItem {
+                id,
+                original_path: pad.clone(),
+                vault_path: "/vault/x".to_string(),
+                sha256: "abc".to_string(),
+                reason_json: "{}".to_string(),
+                quarantined_at: "2026-12-24T00:00:00Z".to_string(),
+                restored_at: None,
+            })
+            .collect();
+        let q_json =
+            serialize_response_bounded(DaemonResponse::QuarantineItems(quarantine)).unwrap();
+        assert!(q_json.len() <= MAX_IPC_FRAME_BYTES);
+        match serde_json::from_str::<DaemonResponse>(&q_json).unwrap() {
+            DaemonResponse::QuarantineItems(kept) => {
+                let ids: Vec<i64> = kept.iter().map(|i| i.id).collect();
+                assert_eq!(ids, vec![3, 2]);
+            }
+            other => panic!("expected QuarantineItems, got {other:?}"),
+        }
+
+        let trust = vec![3, 2, 1]
+            .into_iter()
+            .map(|id| TrustEntry {
+                id,
+                canonical_path: pad.clone(),
+                sha256: "abc".to_string(),
+                decision: "allow".to_string(),
+                note: "ok".to_string(),
+                created_at: "2026-12-24T00:00:00Z".to_string(),
+            })
+            .collect();
+        let t_json = serialize_response_bounded(DaemonResponse::TrustEntries(trust)).unwrap();
+        assert!(t_json.len() <= MAX_IPC_FRAME_BYTES);
+        match serde_json::from_str::<DaemonResponse>(&t_json).unwrap() {
+            DaemonResponse::TrustEntries(kept) => {
+                let ids: Vec<i64> = kept.iter().map(|i| i.id).collect();
+                assert_eq!(ids, vec![3, 2]);
+            }
+            other => panic!("expected TrustEntries, got {other:?}"),
+        }
+
+        let audit = vec![3, 2, 1]
+            .into_iter()
+            .map(|id| AuditRecord {
+                id,
+                timestamp: "2026-12-24T00:00:00Z".to_string(),
+                source: "test".to_string(),
+                target_path: pad.clone(),
+                sha256: Some("abc".to_string()),
+                layer0_severity: "low".to_string(),
+                final_severity: "low".to_string(),
+                model_status: "skipped".to_string(),
+                decision: "allow".to_string(),
+                findings_json: "[]".to_string(),
+            })
+            .collect();
+        let a_json = serialize_response_bounded(DaemonResponse::AuditRecords(audit)).unwrap();
+        assert!(a_json.len() <= MAX_IPC_FRAME_BYTES);
+        match serde_json::from_str::<DaemonResponse>(&a_json).unwrap() {
+            DaemonResponse::AuditRecords(kept) => {
+                let ids: Vec<i64> = kept.iter().map(|i| i.id).collect();
+                assert_eq!(ids, vec![3, 2]);
+            }
+            other => panic!("expected AuditRecords, got {other:?}"),
+        }
     }
 }
