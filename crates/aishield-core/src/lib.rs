@@ -1,6 +1,7 @@
 pub mod checker;
 pub mod checkers;
 pub mod hash;
+pub mod llm;
 pub mod model;
 
 pub use checker::{Checker, CheckerRegistry, InspectContext};
