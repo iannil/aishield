@@ -28,8 +28,10 @@ impl OpenAiCompatProvider {
     pub fn probe_models(&self) -> Result<Vec<String>> {
         let url = format!("{}/models", self.config.base_url.trim_end_matches('/'));
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(2))
             .timeout_read(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
             .build();
         let resp: serde_json::Value = agent.get(&url).call()?.into_json()?;
         let ids = resp
@@ -52,9 +54,11 @@ impl ModelProvider for OpenAiCompatProvider {
             self.config.base_url.trim_end_matches('/')
         );
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(3))
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(3).min(timeout))
             .timeout_read(timeout)
-            .timeout_write(Duration::from_secs(5))
+            .timeout_write(Duration::from_secs(5).min(timeout))
+            .timeout(timeout)
             .build();
         let body = json!({
             "model": self.config.model,

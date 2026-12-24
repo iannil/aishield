@@ -25,6 +25,9 @@ impl Default for LlmConfig {
 }
 
 /// Validates that `base_url` is a loopback HTTP endpoint unless `allow_non_loopback` is explicitly true.
+///
+/// Note: when `allow_non_loopback` is `true`, `https://` endpoints pass validation and return `Ok(())`,
+/// though M1 uses no-TLS `ureq` so HTTPS requests will fail at transport time until TLS support lands.
 pub fn validate_endpoint(base_url: &str, allow_non_loopback: bool) -> Result<()> {
     let trimmed = base_url.trim();
     let rest = if let Some(r) = trimmed.strip_prefix("http://") {
@@ -38,16 +41,52 @@ pub fn validate_endpoint(base_url: &str, allow_non_loopback: bool) -> Result<()>
         bail!("invalid endpoint URL scheme: expected http://");
     };
 
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if host_port.starts_with('[') {
-        host_port
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.chars().any(char::is_whitespace)
+    {
+        bail!("invalid endpoint authority '{authority}'");
+    }
+
+    let (host, port_opt) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some((ipv6_host, after)) = inner.split_once(']') else {
+            bail!("unclosed IPv6 host bracket in '{authority}'");
+        };
+        let port = if after.is_empty() {
+            None
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            Some(port_str)
+        } else {
+            bail!("invalid trailing characters after IPv6 host in '{authority}'");
+        };
+        (ipv6_host, port)
     } else {
-        host_port.split(':').next().unwrap_or("")
+        if authority.contains(']') {
+            bail!("unexpected ']' in non-bracketed host '{authority}'");
+        }
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
     };
+
+    if host.is_empty() {
+        bail!("empty host in endpoint URL");
+    }
+
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("invalid port '{port_str}' in endpoint URL");
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("port out of range '{port_str}'"))?;
+        if port == 0 {
+            bail!("port 0 is not allowed in endpoint URL");
+        }
+    }
 
     let is_loopback = host.eq_ignore_ascii_case("localhost")
         || host
@@ -70,6 +109,7 @@ mod tests {
         assert!(validate_endpoint("http://127.0.0.1:11434/v1", false).is_ok());
         assert!(validate_endpoint("http://localhost:1234/v1", false).is_ok());
         assert!(validate_endpoint("http://[::1]:8080/v1", false).is_ok());
+        assert!(validate_endpoint("http://[::1]/v1", false).is_ok());
     }
 
     #[test]
@@ -86,6 +126,19 @@ mod tests {
         assert!(validate_endpoint("https://api.example.com/v1", true).is_ok());
         assert!(validate_endpoint("ftp://127.0.0.1:11434/v1", false).is_err());
         assert!(validate_endpoint("http://0.0.0.0:11434/v1", false).is_err());
+    }
+
+    #[test]
+    fn rejects_userinfo_and_malformed_authority_bypasses() {
+        assert!(validate_endpoint("http://127.0.0.1:80@evil.com/v1", false).is_err());
+        assert!(validate_endpoint("http://localhost:11434@evil.com/v1", false).is_err());
+        assert!(validate_endpoint("http://[::1]@evil.com/v1", false).is_err());
+        assert!(validate_endpoint("http://[::1]evil.com/v1", false).is_err());
         assert!(validate_endpoint("http://evil.com@127.0.0.1:11434/v1", false).is_err());
+        assert!(validate_endpoint("http://127.0.0.1\\@evil.com/v1", false).is_err());
+        assert!(validate_endpoint("http://127.0.0.1 :11434/v1", false).is_err());
+        assert!(validate_endpoint("http://127.0.0.1:99999/v1", false).is_err());
+        assert!(validate_endpoint("http://127.0.0.1:0/v1", false).is_err());
+        assert!(validate_endpoint("http://127.0.0.1:/v1", false).is_err());
     }
 }

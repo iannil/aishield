@@ -31,8 +31,7 @@ impl LocalModelJudge {
                 Err(_) => (ModelStatus::Degraded, None),
             },
             Err(err) => {
-                let msg = err.to_string().to_ascii_lowercase();
-                if msg.contains("timed out") || msg.contains("timeout") {
+                if is_timeout_error(&err) {
                     (ModelStatus::Timeout, None)
                 } else {
                     (ModelStatus::Error, None)
@@ -40,6 +39,18 @@ impl LocalModelJudge {
             }
         }
     }
+}
+
+fn is_timeout_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                return true;
+            }
+        }
+        let msg = cause.to_string().to_ascii_lowercase();
+        msg.contains("timed out") || msg.contains("timeout")
+    })
 }
 
 #[cfg(test)]
@@ -83,6 +94,75 @@ mod tests {
             Duration::from_secs(5),
         );
         let (status, judgment) = judge.judge("hello", &[]);
+        assert_eq!(status, ModelStatus::Timeout);
+        assert!(judgment.is_none());
+    }
+
+    #[test]
+    fn maps_wrapped_context_timeout_error_status() {
+        struct WrappedTimeoutProvider;
+        impl ModelProvider for WrappedTimeoutProvider {
+            fn complete_json(
+                &self,
+                _system: &str,
+                _user: &str,
+                _timeout: Duration,
+            ) -> Result<String> {
+                let io_err = std::io::Error::new(std::io::ErrorKind::TimedOut, "socket stalled");
+                Err(anyhow::Error::new(io_err).context("local model request failed"))
+            }
+        }
+
+        let judge = LocalModelJudge::new(Box::new(WrappedTimeoutProvider), Duration::from_secs(5));
+        let (status, judgment) = judge.judge("hello", &[]);
+        assert_eq!(status, ModelStatus::Timeout);
+        assert!(judgment.is_none());
+    }
+
+    #[test]
+    fn maps_real_loopback_ureq_timeout_to_timeout_status() {
+        use crate::llm::endpoint::LlmConfig;
+        use crate::llm::provider::OpenAiCompatProvider;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut accepted = None;
+            while !stop_server.load(Ordering::Relaxed) && Instant::now() < deadline {
+                if accepted.is_none() {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            // Hold the accepted socket open without replying until signaled.
+                            accepted = Some(stream);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => break,
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let provider = OpenAiCompatProvider::new(LlmConfig {
+            base_url: format!("http://{addr}/v1"),
+            ..LlmConfig::default()
+        })
+        .unwrap();
+        let judge = LocalModelJudge::new(Box::new(provider), Duration::from_millis(120));
+        let (status, judgment) = judge.judge("hello", &[]);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+
         assert_eq!(status, ModelStatus::Timeout);
         assert!(judgment.is_none());
     }

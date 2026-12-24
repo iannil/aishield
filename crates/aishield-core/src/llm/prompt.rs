@@ -7,7 +7,7 @@ pub const MAX_PROMPT_CONTENT_CHARS: usize = 12_000;
 /// Generates a random 24-character lowercase hex nonce for prompt boundary isolation.
 pub fn generate_nonce() -> String {
     let mut buf = [0u8; 12];
-    let _ = getrandom::getrandom(&mut buf);
+    getrandom::getrandom(&mut buf).expect("OS CSPRNG unavailable");
     hex::encode(buf)
 }
 
@@ -54,6 +54,7 @@ pub fn build_user_prompt(content: &str, findings: &[Finding], nonce: &str) -> St
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawJudgment {
     verdict: String,
     #[serde(default)]
@@ -124,6 +125,12 @@ mod tests {
     #[test]
     fn rejects_invalid_verdict_enum() {
         let raw = r#"{"verdict":"totally_safe","explanation_zh":"ok"}"#;
+        assert!(parse_judgment_json(raw).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_json_fields() {
+        let raw = r#"{"verdict":"low","explanation_zh":"ok","override":"allow"}"#;
         assert!(parse_judgment_json(raw).is_err());
     }
 
