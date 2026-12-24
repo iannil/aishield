@@ -11,9 +11,25 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 5 * 60;
 /// Default idle timeout before the managed `llama-server` process is stopped (5 minutes).
-pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS);
 const LARGE_ARTIFACT_STATUS_CACHE_THRESHOLD: u64 = 16 * 1024 * 1024;
+const POST_SPAWN_LIVENESS_WINDOW: Duration = Duration::from_millis(400);
+const POST_SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+#[cfg(unix)]
+const ALLOWED_CHILD_ENV_VARS: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"];
+#[cfg(windows)]
+const ALLOWED_CHILD_ENV_VARS: &[&str] = &[
+    "PATH",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "LOCALAPPDATA",
+];
 
 /// Configuration for the daemon-supervised local `llama-server` process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,18 +202,9 @@ impl ManagedLlmSupervisor {
             }
         };
 
-        let mut cmd = Command::new(&inner.config.server_bin);
-        cmd.arg("--host")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--model")
-            .arg(&inner.config.model_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let mut cmd = build_llama_command(&inner.config, port);
 
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
                 let wrapped = anyhow::Error::new(err).context(format!(
@@ -208,6 +215,33 @@ impl ManagedLlmSupervisor {
                 return Err(wrapped);
             }
         };
+
+        let liveness_deadline = Instant::now() + POST_SPAWN_LIVENESS_WINDOW;
+        loop {
+            std::thread::sleep(POST_SPAWN_POLL_INTERVAL);
+            match child.try_wait() {
+                Ok(None) => {
+                    if Instant::now() >= liveness_deadline {
+                        break;
+                    }
+                }
+                Ok(Some(exit_status)) => {
+                    inner.process = None;
+                    inner.last_error = None;
+                    bail!(
+                        "managed llama-server exited immediately after spawn with status {exit_status}"
+                    );
+                }
+                Err(err) => {
+                    let _ = terminate_and_reap(&mut child);
+                    inner.process = None;
+                    let wrapped = anyhow::Error::new(err)
+                        .context("failed checking post-spawn managed llama-server liveness");
+                    inner.last_error = Some(wrapped.to_string());
+                    return Err(wrapped);
+                }
+            }
+        }
 
         let endpoint = format!("http://127.0.0.1:{port}/v1");
         inner.process = Some(RunningProcess {
@@ -251,9 +285,10 @@ impl ManagedLlmSupervisor {
             return Ok(false);
         }
 
-        if let Some(mut proc) = inner.process.take() {
+        if let Some(proc) = inner.process.as_mut() {
             terminate_and_reap(&mut proc.child)?;
         }
+        inner.process = None;
         inner.last_error = None;
         Ok(true)
     }
@@ -265,9 +300,10 @@ impl ManagedLlmSupervisor {
             .lock()
             .map_err(|_| anyhow::anyhow!("managed LLM supervisor mutex poisoned"))?;
 
-        if let Some(mut proc) = inner.process.take() {
+        if let Some(proc) = inner.process.as_mut() {
             terminate_and_reap(&mut proc.child)?;
         }
+        inner.process = None;
         inner.last_error = None;
         Ok(build_status_locked(&mut inner))
     }
@@ -304,21 +340,86 @@ impl Drop for ManagedLlmSupervisor {
     }
 }
 
-fn resolve_loopback_port(configured_port: u16) -> Result<u16> {
-    if configured_port != 0 {
-        return Ok(configured_port);
+fn build_llama_command(config: &ManagedLlmConfig, port: u16) -> Command {
+    let mut cmd = Command::new(&config.server_bin);
+    cmd.env_clear();
+    for key in ALLOWED_CHILD_ENV_VARS {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
     }
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .context("failed to bind ephemeral 127.0.0.1:0 port for managed llama-server")?;
+    cmd.arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--model")
+        .arg(&config.model_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn resolve_loopback_port(configured_port: u16) -> Result<u16> {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], configured_port)))
+        .with_context(|| {
+            if configured_port == 0 {
+                "failed to bind ephemeral 127.0.0.1:0 port for managed llama-server".to_string()
+            } else {
+                format!(
+                    "managed llama-server loopback port 127.0.0.1:{configured_port} is unavailable"
+                )
+            }
+        })?;
     let port = listener
         .local_addr()
-        .context("failed to read ephemeral loopback port")?
+        .context("failed to read bound loopback port")?
         .port();
     drop(listener);
     if port == 0 {
-        bail!("ephemeral loopback port allocator returned 0");
+        bail!("loopback port allocator returned 0");
     }
     Ok(port)
+}
+
+#[cfg(unix)]
+fn verify_unix_permissions(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("stat artifact permissions {}", path.display()))?;
+    let mode = meta.permissions().mode();
+    if mode & 0o022 != 0 {
+        bail!(
+            "refusing group/world-writable artifact (mode {:o}): {}",
+            mode & 0o7777,
+            path.display()
+        );
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir_meta = fs::symlink_metadata(parent)
+        .with_context(|| format!("stat artifact parent directory {}", parent.display()))?;
+    if dir_meta.file_type().is_symlink() {
+        bail!("refusing symlink parent directory: {}", parent.display());
+    }
+    let dir_mode = dir_meta.permissions().mode();
+    if (dir_mode & 0o022 != 0) && (dir_mode & 0o1000 == 0) {
+        bail!(
+            "refusing group/world-writable parent directory without sticky bit (mode {:o}): {}",
+            dir_mode & 0o7777,
+            parent.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_unix_permissions(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn verify_configured_artifacts(
@@ -335,6 +436,8 @@ fn verify_configured_artifacts(
             config.server_bin.display()
         )
     })?;
+    verify_unix_permissions(&config.server_bin)?;
+
     verify_file_sha256(
         &config.model_path,
         &config.expected_model_sha256,
@@ -346,6 +449,7 @@ fn verify_configured_artifacts(
             config.model_path.display()
         )
     })?;
+    verify_unix_permissions(&config.model_path)?;
 
     let srv_fp = fingerprint_if_large(&config.server_bin, &config.expected_server_sha256);
     let mdl_fp = fingerprint_if_large(&config.model_path, &config.expected_model_sha256);
@@ -385,7 +489,7 @@ fn check_artifact_ready(
     expected_sha256: &str,
     cache: &mut Option<VerifiedFingerprint>,
 ) -> bool {
-    if validate_sha256_hex(expected_sha256).is_err() {
+    if validate_sha256_hex(expected_sha256).is_err() || verify_unix_permissions(path).is_err() {
         *cache = None;
         return false;
     }
@@ -483,13 +587,68 @@ mod tests {
     fn write_test_file(path: &Path, contents: &[u8], executable: bool) -> String {
         fs::write(path, contents).unwrap();
         #[cfg(unix)]
-        if executable {
+        {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            let mode = if executable { 0o755 } else { 0o600 };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
         }
         #[cfg(not(unix))]
         let _ = executable;
         sha256_bytes(contents)
+    }
+
+    #[test]
+    fn build_llama_command_clears_env_and_forwards_only_allowlist() {
+        let cfg = ManagedLlmConfig::new(
+            PathBuf::from("/opt/llama/llama-server"),
+            PathBuf::from("/opt/llama/model.gguf"),
+            sha256_bytes(b"bin"),
+            sha256_bytes(b"model"),
+        );
+        let cmd = build_llama_command(&cfg, 18080);
+
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "18080",
+                "--model",
+                "/opt/llama/model.gguf",
+            ]
+        );
+
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        if std::env::var_os("PATH").is_some() {
+            assert!(envs.iter().any(|(k, v)| k == "PATH" && v.is_some()));
+        }
+        for (key_str, val) in envs {
+            assert!(val.is_some());
+            assert!(
+                ALLOWED_CHILD_ENV_VARS.contains(&key_str.as_str()),
+                "unexpected env var forwarded to child: {key_str}"
+            );
+            assert!(!matches!(
+                key_str.as_str(),
+                "LD_PRELOAD"
+                    | "LD_LIBRARY_PATH"
+                    | "DYLD_INSERT_LIBRARIES"
+                    | "DYLD_FRAMEWORK_PATH"
+            ));
+        }
     }
 
     #[test]
@@ -579,7 +738,7 @@ mod tests {
         let args_log = dir.path().join("spawned-args.txt");
 
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nsleep 30\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nexec sleep 30\n",
             args_log.display()
         );
         let bin_sha = write_test_file(&bin_path, script.as_bytes(), true);
@@ -646,7 +805,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin_path = dir.path().join("mock-llama-drop");
         let model_path = dir.path().join("model.gguf");
-        let bin_sha = write_test_file(&bin_path, b"#!/bin/sh\nsleep 30\n", true);
+        let bin_sha = write_test_file(&bin_path, b"#!/bin/sh\nexec sleep 30\n", true);
         let model_sha = write_test_file(&model_path, b"dummy-gguf", false);
 
         let sup = ManagedLlmSupervisor::new(ManagedLlmConfig {
@@ -689,5 +848,118 @@ mod tests {
             sha256_bytes(b"b"),
         ));
         assert!(!sup.reap_if_idle(Instant::now() + Duration::from_secs(600)).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_group_or_world_writable_files_and_unsticky_writable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("restricted");
+        fs::create_dir_all(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bin_path = sub.join("llama-server");
+        let model_path = sub.join("model.gguf");
+        let bin_sha = write_test_file(&bin_path, b"#!/bin/sh\nexec sleep 30\n", true);
+        let model_sha = write_test_file(&model_path, b"weights", false);
+
+        let sup = ManagedLlmSupervisor::new(ManagedLlmConfig {
+            server_bin: bin_path.clone(),
+            model_path: model_path.clone(),
+            expected_server_sha256: bin_sha,
+            expected_model_sha256: model_sha,
+            port: 18091,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        });
+        assert!(sup.verify_artifacts().is_ok());
+        assert!(sup.status().server_ready);
+
+        // World-writable server binary rejected
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(sup.ensure_started().is_err());
+        assert!(!sup.status().server_ready);
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Group-writable model rejected
+        fs::set_permissions(&model_path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(sup.ensure_started().is_err());
+        assert!(!sup.status().model_ready);
+        fs::set_permissions(&model_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // World-writable parent dir without sticky bit rejected
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(sup.ensure_started().is_err());
+        assert!(!sup.status().server_ready);
+
+        // Sticky bit on writable parent dir is allowed
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(sup.verify_artifacts().is_ok());
+        assert!(sup.status().server_ready);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_started_reaps_immediately_exiting_child_and_returns_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("exit-immediately");
+        let model_path = dir.path().join("model.gguf");
+        let bin_sha = write_test_file(&bin_path, b"#!/bin/sh\nexit 1\n", true);
+        let model_sha = write_test_file(&model_path, b"weights", false);
+
+        let sup = ManagedLlmSupervisor::new(ManagedLlmConfig {
+            server_bin: bin_path,
+            model_path,
+            expected_server_sha256: bin_sha,
+            expected_model_sha256: model_sha,
+            port: 18092,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        });
+        let err = sup.ensure_started().unwrap_err();
+        assert!(err.to_string().contains("exited immediately"));
+        let st = sup.status();
+        assert_eq!(st.state, ManagedLlmState::Stopped);
+        assert!(st.pid.is_none());
+        assert!(st.endpoint.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_started_refuses_prebound_port_and_supports_ephemeral_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("mock-server-port");
+        let model_path = dir.path().join("model.gguf");
+        let bin_sha = write_test_file(&bin_path, b"#!/bin/sh\nexec sleep 30\n", true);
+        let model_sha = write_test_file(&model_path, b"weights", false);
+
+        // Pre-bind an ephemeral port and verify ManagedLlmSupervisor refuses to start on it.
+        let occupied = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+        let sup_busy = ManagedLlmSupervisor::new(ManagedLlmConfig {
+            server_bin: bin_path.clone(),
+            model_path: model_path.clone(),
+            expected_server_sha256: bin_sha.clone(),
+            expected_model_sha256: model_sha.clone(),
+            port: busy_port,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        });
+        assert!(sup_busy.ensure_started().is_err());
+        assert_eq!(sup_busy.status().state, ManagedLlmState::Error);
+        drop(occupied);
+
+        // port = 0 allocates a free loopback port.
+        let sup_ephemeral = ManagedLlmSupervisor::new(ManagedLlmConfig::new(
+            bin_path,
+            model_path,
+            bin_sha,
+            model_sha,
+        ));
+        let st = sup_ephemeral.ensure_started().unwrap();
+        assert_eq!(st.state, ManagedLlmState::Running);
+        let endpoint = st.endpoint.unwrap();
+        assert!(endpoint.starts_with("http://127.0.0.1:"));
+        assert!(!endpoint.contains(":0/"));
+        sup_ephemeral.stop().unwrap();
     }
 }
