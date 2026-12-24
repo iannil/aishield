@@ -3,6 +3,7 @@ pub mod checkers;
 pub mod hash;
 pub mod llm;
 pub mod model;
+pub mod policy;
 
 pub use checker::{Checker, CheckerRegistry, InspectContext};
 pub use model::{
