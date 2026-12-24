@@ -71,6 +71,22 @@ impl DaemonHandle {
         }
         Ok(())
     }
+
+    /// Waits for the daemon accept loop to exit (e.g., after `DaemonRequest::Shutdown`),
+    /// then stops and joins the filesystem watcher before returning.
+    pub fn wait(mut self) -> Result<()> {
+        if let Some(handle) = self.accept_thread.take() {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("daemon accept thread panicked"))?;
+        }
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(watcher) = self.watcher.take() {
+            watcher.stop();
+            watcher.join()?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for DaemonHandle {
