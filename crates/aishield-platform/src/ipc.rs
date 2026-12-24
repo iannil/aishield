@@ -91,7 +91,7 @@ pub struct IpcStream {
 }
 
 impl IpcStream {
-    /// Sets the read timeout on this stream (no-op on platforms without per-call timeouts).
+    /// Sets the read timeout on this stream (returns `ErrorKind::Unsupported` on Windows).
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
         #[cfg(unix)]
         {
@@ -100,11 +100,14 @@ impl IpcStream {
         #[cfg(windows)]
         {
             let _ = dur;
-            Ok(())
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "named pipe I/O timeouts are not yet supported on Windows",
+            ))
         }
     }
 
-    /// Sets the write timeout on this stream (no-op on platforms without per-call timeouts).
+    /// Sets the write timeout on this stream (returns `ErrorKind::Unsupported` on Windows).
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
         #[cfg(unix)]
         {
@@ -113,7 +116,10 @@ impl IpcStream {
         #[cfg(windows)]
         {
             let _ = dur;
-            Ok(())
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "named pipe I/O timeouts are not yet supported on Windows",
+            ))
         }
     }
 }
@@ -213,14 +219,14 @@ mod unix_impl {
     use anyhow::{bail, Context, Result};
     use std::fs;
     use std::io::ErrorKind;
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     pub(super) struct UnixIpcServer {
         listener: UnixListener,
-        owned_path: Option<PathBuf>,
+        owned: Option<(PathBuf, u64, u64)>,
     }
 
     impl UnixIpcServer {
@@ -236,6 +242,16 @@ mod unix_impl {
             let listener = UnixListener::bind(socket_path)
                 .with_context(|| format!("failed to bind IPC socket at {}", socket_path.display()))?;
 
+            let meta = match fs::symlink_metadata(socket_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = fs::remove_file(socket_path);
+                    return Err(e).with_context(|| {
+                        format!("failed to stat bound IPC socket {}", socket_path.display())
+                    });
+                }
+            };
+
             if let Err(e) = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)) {
                 let _ = fs::remove_file(socket_path);
                 return Err(e).with_context(|| {
@@ -245,7 +261,7 @@ mod unix_impl {
 
             Ok(Self {
                 listener,
-                owned_path: Some(socket_path.to_path_buf()),
+                owned: Some((socket_path.to_path_buf(), meta.dev(), meta.ino())),
             })
         }
 
@@ -261,11 +277,12 @@ mod unix_impl {
 
     impl Drop for UnixIpcServer {
         fn drop(&mut self) {
-            if let Some(path) = self.owned_path.take() {
-                if let Err(e) = fs::remove_file(&path) {
-                    if e.kind() != ErrorKind::NotFound {
-                        // Best-effort cleanup on drop.
-                        let _ = e;
+            if let Some((path, expected_dev, expected_ino)) = self.owned.take() {
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if meta.file_type().is_socket()
+                        && (meta.dev(), meta.ino()) == (expected_dev, expected_ino)
+                    {
+                        let _ = fs::remove_file(&path);
                     }
                 }
             }
@@ -366,6 +383,12 @@ mod unix_impl {
                 socket_path.display()
             );
         }
+        if !meta.file_type().is_socket() {
+            bail!(
+                "refusing to connect to non-socket IPC path: {}",
+                socket_path.display()
+            );
+        }
 
         let deadline = Instant::now() + timeout;
         let stream = loop {
@@ -409,12 +432,11 @@ mod windows_impl {
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY,
-        ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
+        ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GENERIC_READ, GENERIC_WRITE, HANDLE,
         INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{
@@ -422,17 +444,18 @@ mod windows_impl {
     };
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
-        OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING,
+        PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, SetNamedPipeHandleState, WaitNamedPipeW, PIPE_NOWAIT,
-        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-        PIPE_WAIT,
+        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
-    const OWNER_ONLY_SDDL: &str = "D:(A;;GA;;;OW)";
+    // Protected DACL (`D:P`) prevents inheritance from widening permissions beyond owner-only.
+    const OWNER_ONLY_SDDL: &str = "D:P(A;;GA;;;OW)";
     const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+    const MAX_PIPE_INSTANCES: u32 = 64;
 
     pub(super) fn default_pipe_name() -> Result<String> {
         let seed = dirs::home_dir()
@@ -470,7 +493,7 @@ mod windows_impl {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe {
-                    LocalFree(self.0 as HLOCAL);
+                    LocalFree(self.0);
                 }
             }
         }
@@ -513,7 +536,7 @@ mod windows_impl {
                 wide_name.as_ptr(),
                 open_mode,
                 pipe_mode,
-                PIPE_UNLIMITED_INSTANCES,
+                MAX_PIPE_INSTANCES,
                 PIPE_BUFFER_BYTES,
                 PIPE_BUFFER_BYTES,
                 0,
@@ -530,10 +553,14 @@ mod windows_impl {
         Ok(PipeHandle(handle))
     }
 
+    struct PipeServerState {
+        pending: Option<PipeHandle>,
+        nonblocking: bool,
+    }
+
     pub(super) struct WindowsIpcServer {
         pipe_name: String,
-        pending: Mutex<Option<PipeHandle>>,
-        nonblocking: AtomicBool,
+        state: Mutex<PipeServerState>,
     }
 
     impl WindowsIpcServer {
@@ -541,36 +568,85 @@ mod windows_impl {
             let first = create_pipe_instance(pipe_name, true, false)?;
             Ok(Self {
                 pipe_name: pipe_name.to_string(),
-                pending: Mutex::new(Some(first)),
-                nonblocking: AtomicBool::new(false),
+                state: Mutex::new(PipeServerState {
+                    pending: Some(first),
+                    nonblocking: false,
+                }),
             })
         }
 
+        fn ensure_pending(&self) -> Result<()> {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("pipe server mutex poisoned"))?;
+            if guard.pending.is_none() {
+                let handle = create_pipe_instance(&self.pipe_name, false, guard.nonblocking)?;
+                guard.pending = Some(handle);
+            }
+            Ok(())
+        }
+
+        fn restore_or_replace_pending(
+            &self,
+            handle: PipeHandle,
+            handle_nonblocking: bool,
+        ) -> Result<()> {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("pipe server mutex poisoned"))?;
+            if guard.pending.is_some() {
+                drop(handle);
+                return Ok(());
+            }
+            if guard.nonblocking != handle_nonblocking {
+                let mode =
+                    PIPE_READMODE_BYTE | if guard.nonblocking { PIPE_NOWAIT } else { PIPE_WAIT };
+                let ok = unsafe {
+                    SetNamedPipeHandleState(handle.0, &mode, ptr::null(), ptr::null())
+                };
+                if ok == 0 {
+                    drop(handle);
+                    let fresh = create_pipe_instance(&self.pipe_name, false, guard.nonblocking)?;
+                    guard.pending = Some(fresh);
+                    return Ok(());
+                }
+            }
+            guard.pending = Some(handle);
+            Ok(())
+        }
+
         pub(super) fn accept(&self) -> Result<IpcStream> {
-            let nonblocking = self.nonblocking.load(Ordering::Acquire);
-            let handle = {
+            let (handle, nonblocking) = {
                 let mut guard = self
-                    .pending
+                    .state
                     .lock()
                     .map_err(|_| anyhow::anyhow!("pipe server mutex poisoned"))?;
-                match guard.take() {
+                let nonblocking = guard.nonblocking;
+                let handle = match guard.pending.take() {
                     Some(h) => h,
                     None => create_pipe_instance(&self.pipe_name, false, nonblocking)?,
-                }
+                };
+                (handle, nonblocking)
             };
 
             let connected = unsafe { ConnectNamedPipe(handle.0, ptr::null_mut()) };
             if connected == 0 {
                 let code = unsafe { GetLastError() };
-                if code == ERROR_PIPE_LISTENING && nonblocking {
-                    if let Ok(mut guard) = self.pending.lock() {
-                        if guard.is_none() {
-                            *guard = Some(handle);
-                        }
-                    }
+                if nonblocking && code == ERROR_PIPE_LISTENING {
+                    self.restore_or_replace_pending(handle, nonblocking)?;
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+                }
+                if nonblocking && (code == ERROR_NO_DATA || code == ERROR_BROKEN_PIPE) {
+                    let ensured = self.ensure_pending();
+                    drop(handle);
+                    ensured?;
                     return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
                 }
                 if code != ERROR_PIPE_CONNECTED {
+                    let _ = self.ensure_pending();
+                    drop(handle);
                     return Err(io::Error::from_raw_os_error(code as i32))
                         .context("ConnectNamedPipe failed");
                 }
@@ -579,10 +655,20 @@ mod windows_impl {
             // Ensure the connected client stream uses blocking I/O even if accept was non-blocking.
             if nonblocking {
                 let mode = PIPE_READMODE_BYTE | PIPE_WAIT;
-                unsafe {
-                    SetNamedPipeHandleState(handle.0, &mode, ptr::null(), ptr::null());
+                let ok = unsafe {
+                    SetNamedPipeHandleState(handle.0, &mode, ptr::null(), ptr::null())
+                };
+                if ok == 0 {
+                    let err = io::Error::last_os_error();
+                    let _ = self.ensure_pending();
+                    drop(handle);
+                    return Err(err).context("failed to restore PIPE_WAIT on accepted named pipe");
                 }
             }
+
+            // Replenish the standby listening instance before returning the connected stream
+            // so the pipe instance count never drops to zero while `IpcServer` lives.
+            self.ensure_pending()?;
 
             Ok(IpcStream {
                 inner: WindowsIpcStream { handle },
@@ -590,12 +676,11 @@ mod windows_impl {
         }
 
         pub(super) fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-            self.nonblocking.store(nonblocking, Ordering::Release);
-            let guard = self
-                .pending
+            let mut guard = self
+                .state
                 .lock()
                 .map_err(|_| io::Error::other("pipe server mutex poisoned"))?;
-            if let Some(handle) = guard.as_ref() {
+            if let Some(handle) = guard.pending.as_ref() {
                 let mode = PIPE_READMODE_BYTE | if nonblocking { PIPE_NOWAIT } else { PIPE_WAIT };
                 let ok = unsafe {
                     SetNamedPipeHandleState(handle.0, &mode, ptr::null(), ptr::null())
@@ -604,6 +689,7 @@ mod windows_impl {
                     return Err(io::Error::last_os_error());
                 }
             }
+            guard.nonblocking = nonblocking;
             Ok(())
         }
     }
@@ -662,14 +748,9 @@ mod windows_impl {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            let ok = unsafe { FlushFileBuffers(self.handle.0) };
-            if ok == 0 {
-                let code = unsafe { GetLastError() };
-                if code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA {
-                    return Ok(());
-                }
-                return Err(io::Error::from_raw_os_error(code as i32));
-            }
+            // WriteFile writes directly to the kernel pipe buffer; calling FlushFileBuffers
+            // on a named pipe blocks indefinitely until the remote drains all bytes,
+            // deadlocking bidirectional callers.
             Ok(())
         }
     }
@@ -710,7 +791,7 @@ mod windows_impl {
                     .with_context(|| format!("timed out waiting for named pipe {pipe_name}"));
             }
 
-            let wait_ms = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
+            let wait_ms = remaining.as_millis().clamp(1, (u32::MAX - 1) as u128) as u32;
             let waited = unsafe { WaitNamedPipeW(wide_name.as_ptr(), wait_ms) };
             if waited == 0 {
                 return Err(io::Error::last_os_error())
@@ -867,5 +948,41 @@ mod tests {
         let link_dir = dir.path().join("link_dir");
         symlink(&real_dir, &link_dir).unwrap();
         assert!(IpcServer::bind(&IpcEndpoint::UnixSocket(link_dir.join("aishield.sock"))).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_drop_does_not_unlink_replaced_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("aishield.sock");
+        let endpoint = IpcEndpoint::UnixSocket(sock_path.clone());
+
+        let old_server = IpcServer::bind(&endpoint).expect("bind old server");
+        // Simulate external unlink and replacement by a new server at the same path.
+        std::fs::remove_file(&sock_path).expect("remove old socket path");
+        let new_server = IpcServer::bind(&endpoint).expect("bind replacement server");
+        assert!(sock_path.exists());
+
+        // Dropping the old server must NOT unlink the replacement server's socket.
+        drop(old_server);
+        assert!(
+            sock_path.exists(),
+            "dropping old server must preserve replacement socket at same path"
+        );
+
+        let ep_client = endpoint.clone();
+        let client_thread = std::thread::spawn(move || {
+            let mut c = connect(&ep_client, Duration::from_secs(2)).expect("connect replacement");
+            write_frame(&mut c, "replacement-alive").expect("write frame");
+        });
+        let mut accepted = new_server.accept().expect("replacement accept");
+        assert_eq!(
+            read_frame_bounded(&mut accepted).unwrap().as_deref(),
+            Some("replacement-alive")
+        );
+        client_thread.join().unwrap();
+
+        drop(new_server);
+        assert!(!sock_path.exists());
     }
 }
