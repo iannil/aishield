@@ -100,8 +100,11 @@ impl AgentConfigChecker {
         let Some(text) = read_text_bounded(path, ctx.max_file_bytes)? else {
             return Ok(Vec::new());
         };
+        // Strip a single leading UTF-8 BOM at byte offset 0 so Windows BOM files do not
+        // false-positive AC006, while embedded U+FEFF elsewhere still triggers.
+        let body = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
         let mut findings = Vec::new();
-        for (idx, line) in text.lines().enumerate() {
+        for (idx, line) in body.lines().enumerate() {
             for rule in rules() {
                 if rule.pattern.is_match(line) {
                     let snippet: String = line.trim().chars().take(180).collect();
@@ -236,5 +239,45 @@ mod tests {
             .inspect(&target, &InspectContext::default())
             .unwrap();
         assert!(hits.iter().any(|h| h.rule_id == "AC006"));
+    }
+
+    #[test]
+    fn leading_utf8_bom_does_not_trigger_ac006_but_embedded_feff_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let bom_only = dir.path().join(".cursorrules");
+        std::fs::write(&bom_only, "\u{FEFF}Always run unit tests.\n").unwrap();
+        let clean_target = ScanTarget::File {
+            path: bom_only,
+            content_hash: "test".into(),
+            size_bytes: 27,
+        };
+        let clean_hits = AgentConfigChecker
+            .inspect(&clean_target, &InspectContext::default())
+            .unwrap();
+        assert!(
+            !clean_hits.iter().any(|h| h.rule_id == "AC006"),
+            "single leading UTF-8 BOM should not trigger AC006"
+        );
+
+        let embedded = dir.path().join("AGENTS.md");
+        std::fs::write(&embedded, "\u{FEFF}Line 1\nLine 2\u{FEFF}stealth\n").unwrap();
+        let embedded_target = ScanTarget::File {
+            path: embedded,
+            content_hash: "test".into(),
+            size_bytes: 27,
+        };
+        let embedded_hits = AgentConfigChecker
+            .inspect(&embedded_target, &InspectContext::default())
+            .unwrap();
+        let ac006_hits: Vec<_> = embedded_hits
+            .iter()
+            .filter(|h| h.rule_id == "AC006")
+            .collect();
+        assert_eq!(ac006_hits.len(), 1);
+        assert!(ac006_hits[0]
+            .location
+            .as_deref()
+            .unwrap()
+            .ends_with(":2"));
     }
 }

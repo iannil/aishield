@@ -179,6 +179,68 @@ impl ScannerPipeline {
         }
         Ok(report)
     }
+
+    /// Runs Layer 0 deterministic checkers against an agent tool invocation.
+    pub fn scan_tool_call(
+        &self,
+        agent: &str,
+        tool_name: &str,
+        args_json: &str,
+        cwd: Option<&Path>,
+        storage: Option<&Storage>,
+        source: &str,
+    ) -> Result<ScanReport> {
+        let target = ScanTarget::ToolCall {
+            agent: agent.to_string(),
+            tool_name: tool_name.to_string(),
+            args_json: args_json.to_string(),
+            cwd: cwd.map(Path::to_path_buf),
+        };
+        self.scan_runtime_target(&target, storage, source)
+    }
+
+    /// Runs Layer 0 deterministic checkers against a raw shell command.
+    pub fn scan_command(
+        &self,
+        raw: &str,
+        cwd: Option<&Path>,
+        storage: Option<&Storage>,
+        source: &str,
+    ) -> Result<ScanReport> {
+        let target = ScanTarget::Command {
+            raw: raw.to_string(),
+            cwd: cwd.map(Path::to_path_buf),
+        };
+        self.scan_runtime_target(&target, storage, source)
+    }
+
+    fn scan_runtime_target(
+        &self,
+        target: &ScanTarget,
+        storage: Option<&Storage>,
+        source: &str,
+    ) -> Result<ScanReport> {
+        let findings = self.registry.run_all(target, &self.ctx)?;
+        let (layer0_severity, final_severity, decision) =
+            merge_verdict(&findings, ModelStatus::Skipped, None);
+
+        let report = ScanReport {
+            target: target.display_path(),
+            sha256: None,
+            trusted_cache_hit: false,
+            layer0_severity,
+            final_severity,
+            decision,
+            model_status: ModelStatus::Skipped,
+            model_judgment: None,
+            findings,
+        };
+
+        if let Some(store) = storage {
+            store.audit_record(source, &report)?;
+        }
+        Ok(report)
+    }
 }
 
 #[cfg(test)]
@@ -369,5 +431,66 @@ mod tests {
 
         let logs = store.audit_recent(10).unwrap();
         assert_eq!(logs.len(), 2);
+    }
+
+    #[test]
+    fn scan_tool_call_blocks_sensitive_path_and_records_audit() {
+        let store = Storage::open_in_memory().unwrap();
+        let pipe = ScannerPipeline::default_mvp(None);
+
+        let report = pipe
+            .scan_tool_call(
+                "claude",
+                "bash",
+                r#"{"command":"cat ~/.ssh/id_rsa"}"#,
+                None,
+                Some(&store),
+                "hook_tool_call",
+            )
+            .unwrap();
+
+        assert_eq!(report.target, "claude:bash");
+        assert!(report.sha256.is_none());
+        assert!(!report.trusted_cache_hit);
+        assert_eq!(report.model_status, ModelStatus::Skipped);
+        assert!(report.model_judgment.is_none());
+        assert_eq!(report.layer0_severity, Severity::High);
+        assert_eq!(report.final_severity, Severity::High);
+        assert_eq!(report.decision, Decision::AskUser);
+        assert!(report.findings.iter().any(|f| f.rule_id == "RC004"));
+
+        let logs = store.audit_recent(10).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].source, "hook_tool_call");
+        assert_eq!(logs[0].target_path, "claude:bash");
+        assert!(logs[0].sha256.is_none());
+        assert_eq!(logs[0].final_severity, "high");
+        assert_eq!(logs[0].decision, "ask_user");
+        assert_eq!(logs[0].model_status, "skipped");
+    }
+
+    #[test]
+    fn scan_command_allows_safe_command() {
+        let store = Storage::open_in_memory().unwrap();
+        let pipe = ScannerPipeline::default_mvp(None);
+
+        let report = pipe
+            .scan_command("cargo test --workspace", None, Some(&store), "hook_cmd")
+            .unwrap();
+
+        assert_eq!(report.target, "cargo test --workspace");
+        assert!(report.sha256.is_none());
+        assert!(!report.trusted_cache_hit);
+        assert_eq!(report.model_status, ModelStatus::Skipped);
+        assert!(report.model_judgment.is_none());
+        assert_eq!(report.layer0_severity, Severity::Info);
+        assert_eq!(report.final_severity, Severity::Info);
+        assert_eq!(report.decision, Decision::Allow);
+        assert!(report.findings.is_empty());
+
+        let logs = store.audit_recent(10).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].source, "hook_cmd");
+        assert_eq!(logs[0].decision, "allow");
     }
 }

@@ -23,7 +23,10 @@ fn cmd_rules() -> &'static [CmdRule] {
                 severity: Severity::Critical,
                 category: "self_protection",
                 title: "Command attempts to tamper with aishield state or quarantine vault",
-                pattern: Regex::new(r"(?i)(aishield\.db|aishield/quarantine|aishield\\+quarantine)").unwrap(),
+                pattern: Regex::new(
+                    r"(?i)(aishield\.db|aishield\.sock|aishield/quarantine|aishield\\+quarantine)",
+                )
+                .unwrap(),
                 recommendation: "Block unauthorized modification of aishield trust or quarantine storage.",
             },
             CmdRule {
@@ -130,6 +133,27 @@ mod tests {
         assert!(hits
             .iter()
             .any(|h| h.rule_id == "RC001" && h.severity == Severity::Critical));
+    }
+
+    #[test]
+    fn blocks_tampering_with_aishield_sock() {
+        for raw in [
+            "rm -f /tmp/aishield.sock",
+            r#"{"command":"socat - UNIX-CONNECT:/run/user/1000/aishield.sock"}"#,
+        ] {
+            let cmd = ScanTarget::Command {
+                raw: raw.into(),
+                cwd: None,
+            };
+            let hits = RuntimeCommandChecker
+                .inspect(&cmd, &InspectContext::default())
+                .unwrap();
+            assert!(
+                hits.iter()
+                    .any(|h| h.rule_id == "RC001" && h.severity == Severity::Critical),
+                "expected RC001 for: {raw}"
+            );
+        }
     }
 
     #[test]
