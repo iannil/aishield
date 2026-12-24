@@ -29,6 +29,7 @@ name = "aishield-cli"
 version = "0.1.0"
 dependencies = [
  "aishield-core",
+ "aishield-daemon",
  "aishield-platform",
  "anyhow",
  "clap",

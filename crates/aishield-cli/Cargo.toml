@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 aishield-core = { path = "../aishield-core" }
+aishield-daemon = { path = "../aishield-daemon" }
 aishield-platform = { path = "../aishield-platform" }
 anyhow.workspace = true
 clap.workspace = true
