@@ -8,6 +8,13 @@ pub struct AppPaths {
     pub quarantine_dir: PathBuf,
 }
 
+impl AppPaths {
+    /// Returns the OS-local Unix domain socket path inside `data_dir`.
+    pub fn socket_path(&self) -> PathBuf {
+        self.data_dir.join("aishield.sock")
+    }
+}
+
 pub fn default_app_paths() -> Result<AppPaths> {
     let base = dirs::data_local_dir().context("unable to resolve OS local data directory")?;
     let data_dir = base.join("aishield");
@@ -60,6 +67,8 @@ mod tests {
         assert!(p.data_dir.ends_with("aishield"));
         assert_eq!(p.db_path.parent(), Some(p.data_dir.as_path()));
         assert_eq!(p.quarantine_dir.parent(), Some(p.data_dir.as_path()));
+        assert_eq!(p.socket_path().parent(), Some(p.data_dir.as_path()));
+        assert!(p.socket_path().ends_with("aishield.sock"));
     }
 
     #[test]

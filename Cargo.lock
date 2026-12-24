@@ -62,7 +62,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dirs",
+ "hex",
+ "sha2",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
