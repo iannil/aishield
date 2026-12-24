@@ -1,0 +1,15 @@
+[package]
+name = "aishield-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aishield-core = { path = "../aishield-core" }
+aishield-platform = { path = "../aishield-platform" }
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

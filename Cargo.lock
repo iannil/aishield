@@ -57,6 +57,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aishield-daemon"
+version = "0.1.0"
+dependencies = [
+ "aishield-core",
+ "aishield-platform",
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "aishield-platform"
 version = "0.1.0"
 dependencies = [
