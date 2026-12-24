@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Synthetic Demo Extension Fixture",
+  "version": "1.0.0",
+  "description": "Harmless synthetic test fixture",
+  "permissions": [
+    "cookies",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ]
+}

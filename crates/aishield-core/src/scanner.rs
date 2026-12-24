@@ -1,6 +1,9 @@
 use crate::checker::{CheckerRegistry, InspectContext};
 use crate::checkers::agent_config::is_agent_instruction_file;
-use crate::checkers::{AgentConfigChecker, RuntimeCommandChecker, ScriptIocChecker};
+use crate::checkers::{
+    AgentConfigChecker, BrowserExtChecker, DownloadDropChecker, RuntimeCommandChecker,
+    ScriptIocChecker, StartupTaskChecker,
+};
 use crate::hash::{hash_directory_sha256, hash_file_sha256, read_text_bounded};
 use crate::llm::LocalModelJudge;
 use crate::model::{
@@ -31,16 +34,23 @@ pub struct ScannerPipeline {
 }
 
 impl ScannerPipeline {
-    pub fn default_mvp(judge: Option<LocalModelJudge>) -> Self {
+    pub fn default_all(judge: Option<LocalModelJudge>) -> Self {
         let mut registry = CheckerRegistry::new();
         registry.register(AgentConfigChecker);
         registry.register(ScriptIocChecker);
         registry.register(RuntimeCommandChecker);
+        registry.register(DownloadDropChecker);
+        registry.register(StartupTaskChecker);
+        registry.register(BrowserExtChecker);
         Self {
             registry,
             judge,
             ctx: InspectContext::default(),
         }
+    }
+
+    pub fn default_mvp(judge: Option<LocalModelJudge>) -> Self {
+        Self::default_all(judge)
     }
 
     pub fn scan_path(

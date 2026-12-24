@@ -16,8 +16,8 @@ use aishield_daemon::{
     ManagedLlmStatus,
 };
 use aishield_platform::{
-    agent_watch_dirs, default_app_paths, default_ipc_endpoint, AppPaths, IpcEndpoint,
-    MAX_IPC_FRAME_BYTES,
+    agent_watch_dirs, default_app_paths, default_ipc_endpoint, general_pc_audit_dirs, AppPaths,
+    GeneralPcAuditDir, IpcEndpoint, MAX_IPC_FRAME_BYTES,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -85,6 +85,11 @@ enum Commands {
     Hook {
         #[command(subcommand)]
         action: HookAction,
+    },
+    /// Read-only audit of OS user-level general PC directories (Downloads, autostart, browser extensions)
+    AuditPc {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -380,6 +385,127 @@ fn format_managed_model_status(status: &ManagedLlmStatus) -> String {
         "Managed model state={state_str} endpoint={endpoint_str} pid={pid_str} server_ready={} model_ready={} idle_timeout_secs={}\n",
         status.server_ready, status.model_ready, status.idle_timeout_secs
     )
+}
+
+struct AuditPcEntry {
+    label: String,
+    path: String,
+    report: Option<ScanReport>,
+    skipped: Option<String>,
+}
+
+impl AuditPcEntry {
+    fn to_json_value(&self) -> Result<serde_json::Value> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("label".into(), serde_json::Value::String(self.label.clone()));
+        obj.insert("path".into(), serde_json::Value::String(self.path.clone()));
+        if let Some(report) = &self.report {
+            obj.insert("report".into(), serde_json::to_value(report)?);
+        }
+        if let Some(skipped) = &self.skipped {
+            obj.insert("skipped".into(), serde_json::Value::String(skipped.clone()));
+        }
+        Ok(serde_json::Value::Object(obj))
+    }
+}
+
+fn audit_pc_dirs(dirs: &[GeneralPcAuditDir], json: bool) -> Result<(i32, String)> {
+    let pipe = ScannerPipeline::default_all(None);
+    let mut entries = Vec::with_capacity(dirs.len());
+    let mut flagged = false;
+
+    for dir in dirs {
+        let path_str = dir.path.display().to_string();
+        let entry = match std::fs::symlink_metadata(&dir.path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => AuditPcEntry {
+                label: dir.label.to_string(),
+                path: path_str,
+                report: None,
+                skipped: Some("directory does not exist".to_string()),
+            },
+            Err(err) => AuditPcEntry {
+                label: dir.label.to_string(),
+                path: path_str,
+                report: None,
+                skipped: Some(format!("unavailable: {err}")),
+            },
+            Ok(meta) if meta.file_type().is_symlink() => AuditPcEntry {
+                label: dir.label.to_string(),
+                path: path_str,
+                report: None,
+                skipped: Some("refused symlink directory".to_string()),
+            },
+            Ok(meta) if !meta.is_dir() => AuditPcEntry {
+                label: dir.label.to_string(),
+                path: path_str,
+                report: None,
+                skipped: Some("not a directory".to_string()),
+            },
+            Ok(_) => match pipe.scan_path(&dir.path, None, "cli:audit-pc", false) {
+                Ok(report) => {
+                    if matches!(
+                        report.decision,
+                        Decision::AskUser | Decision::Block | Decision::Quarantine
+                    ) {
+                        flagged = true;
+                    }
+                    AuditPcEntry {
+                        label: dir.label.to_string(),
+                        path: path_str,
+                        report: Some(report),
+                        skipped: None,
+                    }
+                }
+                Err(err) => AuditPcEntry {
+                    label: dir.label.to_string(),
+                    path: path_str,
+                    report: None,
+                    skipped: Some(format!("scan skipped: {err}")),
+                },
+            },
+        };
+        entries.push(entry);
+    }
+
+    let output = if json {
+        let json_entries: Vec<serde_json::Value> = entries
+            .iter()
+            .map(AuditPcEntry::to_json_value)
+            .collect::<Result<_>>()?;
+        format!("{}\n", serde_json::to_string_pretty(&json_entries)?)
+    } else {
+        let mut out = String::new();
+        for entry in &entries {
+            if let Some(report) = &entry.report {
+                out.push_str(&format!(
+                    "[{}] {} -> {:?} (findings={}, layer0={})\n",
+                    entry.label,
+                    entry.path,
+                    report.decision,
+                    report.findings.len(),
+                    report.layer0_severity
+                ));
+                for f in &report.findings {
+                    out.push_str(&format!(
+                        "  [{}] {} ({}) {} -> {}\n",
+                        f.severity,
+                        f.rule_id,
+                        f.location.as_deref().unwrap_or("-"),
+                        f.title,
+                        f.evidence
+                    ));
+                }
+            } else if let Some(reason) = &entry.skipped {
+                out.push_str(&format!(
+                    "[{}] {} -> skipped ({reason})\n",
+                    entry.label, entry.path
+                ));
+            }
+        }
+        out
+    };
+
+    Ok((if flagged { 2 } else { 0 }, output))
 }
 
 fn format_scan_report(report: &ScanReport, json: bool) -> Result<String> {
@@ -775,6 +901,7 @@ fn execute_command_with(
                 Ok((0, format!("{json}\n")))
             }
         },
+        Commands::AuditPc { json } => audit_pc_dirs(&general_pc_audit_dirs(), json),
     }
 }
 
@@ -893,6 +1020,8 @@ mod tests {
         assert!(Cli::try_parse_from(["aishield", "hook", "install", "git"]).is_ok());
         assert!(Cli::try_parse_from(["aishield", "hook", "uninstall", "git", "/tmp/repo"]).is_ok());
         assert!(Cli::try_parse_from(["aishield", "hook", "run", "claude-code"]).is_ok());
+        assert!(Cli::try_parse_from(["aishield", "audit-pc"]).is_ok());
+        assert!(Cli::try_parse_from(["aishield", "audit-pc", "--json"]).is_ok());
     }
 
     #[test]
@@ -1505,5 +1634,64 @@ mod tests {
         assert!(formatted.contains("state=unconfigured"), "{formatted}");
         assert!(formatted.contains("server_ready=false"), "{formatted}");
         assert!(formatted.contains("model_ready=false"), "{formatted}");
+    }
+
+    #[test]
+    fn audit_pc_scans_existing_non_symlink_dirs_read_only_and_skips_missing_or_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let downloads = workspace_fixture("tests/fixtures/general_pc/downloads");
+        let benign = workspace_fixture("tests/fixtures/general_pc/benign");
+        let missing = tmp.path().join("does_not_exist");
+
+        let mut dirs = vec![
+            GeneralPcAuditDir {
+                label: "Downloads",
+                path: downloads,
+            },
+            GeneralPcAuditDir {
+                label: "Benign",
+                path: benign.clone(),
+            },
+            GeneralPcAuditDir {
+                label: "Missing",
+                path: missing,
+            },
+        ];
+
+        #[cfg(unix)]
+        {
+            let link_path = tmp.path().join("symlink_dir");
+            std::os::unix::fs::symlink(&benign, &link_path).unwrap();
+            dirs.push(GeneralPcAuditDir {
+                label: "Symlink",
+                path: link_path,
+            });
+        }
+
+        let (code, json_out) = audit_pc_dirs(&dirs, true).unwrap();
+        assert_eq!(code, 2);
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr[0]["label"], "Downloads");
+        assert!(arr[0]["report"].is_object());
+        assert_eq!(arr[1]["label"], "Benign");
+        assert_eq!(arr[1]["report"]["decision"], "allow");
+        assert_eq!(arr[2]["label"], "Missing");
+        assert!(arr[2]["skipped"].as_str().unwrap().contains("does not exist"));
+        #[cfg(unix)]
+        {
+            assert_eq!(arr[3]["label"], "Symlink");
+            assert!(arr[3]["skipped"].as_str().unwrap().contains("symlink"));
+        }
+
+        // Benign-only audit returns exit code 0 and clean text summary.
+        let benign_only = vec![GeneralPcAuditDir {
+            label: "Benign",
+            path: benign,
+        }];
+        let (ok_code, text_out) = audit_pc_dirs(&benign_only, false).unwrap();
+        assert_eq!(ok_code, 0);
+        assert!(text_out.contains("[Benign]"), "{text_out}");
+        assert!(text_out.contains("Allow"), "{text_out}");
     }
 }
