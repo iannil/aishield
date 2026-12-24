@@ -1,1 +1,9 @@
-// Populated in Tasks 2-8.
+pub mod checker;
+pub mod hash;
+pub mod model;
+
+pub use checker::{Checker, CheckerRegistry, InspectContext};
+pub use model::{
+    CheckerCategory, Decision, Finding, ModelJudgment, ModelStatus, ScanReport, ScanTarget,
+    Severity, DEFAULT_MAX_DIR_DEPTH, DEFAULT_MAX_FILE_BYTES,
+};
