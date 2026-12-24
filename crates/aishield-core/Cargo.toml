@@ -2,6 +2,7 @@
 name = "aishield-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 aishield-platform = { path = "../aishield-platform" }

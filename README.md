@@ -161,4 +161,4 @@ cd apps/aishield-gui && npm ci && npm run build
 GitHub Actions CI runs `cargo test --workspace` and `cargo build --workspace --bins` across `ubuntu-latest`, `macos-latest`, and `windows-latest`, plus the `gui-frontend` TypeScript/Vite build job.
 
 ## License
-Pending maintainer selection prior to first public release (Apache-2.0 or MIT recommended).
+Licensed under the [Apache License 2.0](LICENSE).

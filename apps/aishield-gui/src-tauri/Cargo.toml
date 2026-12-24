@@ -4,6 +4,7 @@
 name = "aishield-gui"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 description = "Tauri 2 desktop tray & local security console for aishield"
 
 [build-dependencies]
