@@ -1,0 +1,18 @@
+[package]
+name = "aishield-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aishield"
+path = "src/main.rs"
+
+[dependencies]
+aishield-core = { path = "../aishield-core" }
+aishield-platform = { path = "../aishield-platform" }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

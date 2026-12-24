@@ -1,0 +1,22 @@
+[package]
+name = "aishield-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aishield-platform = { path = "../aishield-platform" }
+anyhow.workspace = true
+chrono.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
