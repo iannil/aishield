@@ -6,8 +6,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_VAULT_FILENAME_BYTES: usize = 240;
@@ -78,6 +79,126 @@ fn copy_file_new(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn promote_temp_file_new(tmp_path: &Path, dest: &Path) -> Result<()> {
+    match fs::hard_link(tmp_path, dest) {
+        Ok(()) => {
+            if let Err(err) = fs::remove_file(tmp_path) {
+                let _ = fs::remove_file(dest);
+                let _ = fs::remove_file(tmp_path);
+                return Err(err).context("remove temporary quarantine part file");
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(tmp_path);
+            bail!("quarantine destination already exists: {}", dest.display());
+        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            if dest.exists() || fs::symlink_metadata(dest).is_ok() {
+                let _ = fs::remove_file(tmp_path);
+                bail!("quarantine destination already exists: {}", dest.display());
+            }
+            if let Err(rename_err) = fs::rename(tmp_path, dest) {
+                let _ = fs::remove_file(tmp_path);
+                return Err(rename_err).context("rename temporary quarantine part file");
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::remove_file(tmp_path);
+            Err(err).context("link temporary quarantine part file to vault destination")
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_and_hash_new(
+    src: &Path,
+    expected_unix_id: Option<(u64, u64)>,
+    quarantine_dir: &Path,
+    ts: &str,
+    nonce_hex: &str,
+    file_name: &str,
+    max_bytes: u64,
+    expected_sha256: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    let mut src_file = File::open(src).with_context(|| format!("open {}", src.display()))?;
+    let src_meta = src_file
+        .metadata()
+        .with_context(|| format!("stat open {}", src.display()))?;
+    if !src_meta.is_file() {
+        bail!("quarantine target is not a regular file: {}", src.display());
+    }
+    #[cfg(unix)]
+    if let Some((expected_dev, expected_ino)) = expected_unix_id {
+        use std::os::unix::fs::MetadataExt;
+        if (src_meta.dev(), src_meta.ino()) != (expected_dev, expected_ino) {
+            bail!("quarantine target changed before open: {}", src.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_unix_id;
+
+    let tmp_path = quarantine_dir.join(format!(".{ts}_{nonce_hex}.part"));
+    // Open tmp_path with create_new(true) outside cleanup so AlreadyExists never deletes an existing file.
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .with_context(|| format!("create temporary quarantine file {}", tmp_path.display()))?;
+
+    let stream_res = (|| -> Result<String> {
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 8192];
+        let mut total: u64 = 0;
+        loop {
+            let n = match src_file.read(&mut buf) {
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            };
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > max_bytes {
+                bail!(
+                    "file exceeds max quarantine size ({max_bytes} bytes): {}",
+                    src.display()
+                );
+            }
+            hasher.update(&buf[..n]);
+            tmp_file.write_all(&buf[..n])?;
+        }
+        tmp_file.sync_all()?;
+        Ok(hex::encode(hasher.finalize()))
+    })();
+
+    drop(tmp_file);
+    let sha256 = match stream_res {
+        Ok(digest) => digest,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    if let Some(expected) = expected_sha256 {
+        if sha256 != expected {
+            let _ = fs::remove_file(&tmp_path);
+            bail!(
+                "cannot quarantine {}: file changed since alert (expected {expected}, got {sha256})",
+                src.display()
+            );
+        }
+    }
+
+    let vault_filename = build_vault_filename(ts, &sha256, nonce_hex, file_name);
+    let dest = quarantine_dir.join(vault_filename);
+    promote_temp_file_new(&tmp_path, &dest)?;
+    Ok((dest, sha256))
+}
+
 impl Storage {
     pub fn quarantine_file(
         &self,
@@ -119,25 +240,23 @@ impl Storage {
                 canon.display()
             );
         }
+        let expected_unix_id: Option<(u64, u64)>;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if (meta.dev(), meta.ino()) != (canon_meta.dev(), canon_meta.ino()) {
+            let meta_id = (meta.dev(), meta.ino());
+            let canon_id = (canon_meta.dev(), canon_meta.ino());
+            if meta_id != canon_id {
                 bail!(
                     "quarantine target changed during canonicalization: {}",
                     target.display()
                 );
             }
+            expected_unix_id = Some(canon_id);
         }
-
-        let sha256 = hash_file_sha256(&canon, DEFAULT_MAX_FILE_BYTES.saturating_mul(50))?;
-        if let Some(expected) = expected_sha256 {
-            if sha256 != expected {
-                bail!(
-                    "cannot quarantine {}: file changed since alert (expected {expected}, got {sha256})",
-                    canon.display()
-                );
-            }
+        #[cfg(not(unix))]
+        {
+            expected_unix_id = None;
         }
 
         fs::create_dir_all(quarantine_dir)?;
@@ -147,10 +266,18 @@ impl Storage {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("file");
-        let vault_filename = build_vault_filename(&ts, &sha256, &nonce_hex, raw_name);
-        let dest = quarantine_dir.join(vault_filename);
+        let max_bytes = DEFAULT_MAX_FILE_BYTES.saturating_mul(50);
 
-        copy_file_new(&canon, &dest)?;
+        let (dest, sha256) = copy_and_hash_new(
+            &canon,
+            expected_unix_id,
+            quarantine_dir,
+            &ts,
+            &nonce_hex,
+            raw_name,
+            max_bytes,
+            expected_sha256,
+        )?;
 
         if let Err(err) = ensure_within_root(quarantine_dir, &dest) {
             let _ = fs::remove_file(&dest);
@@ -414,7 +541,11 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("file changed"), "{err}");
         assert_eq!(fs::read_to_string(&f).unwrap(), "modified content");
-        assert!(!vault_dir.exists());
+        let remaining: Vec<_> = fs::read_dir(&vault_dir).unwrap().collect();
+        assert!(
+            remaining.is_empty(),
+            "expected no vault/temp files after hash mismatch, got {remaining:?}"
+        );
         assert!(store.quarantine_list().unwrap().is_empty());
 
         let actual_sha = hash_file_sha256(&f, DEFAULT_MAX_FILE_BYTES).unwrap();
@@ -428,5 +559,30 @@ mod tests {
             .unwrap();
         assert_eq!(item.sha256, actual_sha);
         assert!(!f.exists());
+    }
+
+    #[test]
+    fn copy_and_hash_new_cleans_up_temp_file_on_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_dir = dir.path().join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+        let f = dir.path().join("too_big.sh");
+        fs::write(&f, "0123456789").unwrap();
+
+        let err = copy_and_hash_new(
+            &f,
+            None,
+            &vault_dir,
+            "20261224120000",
+            "deadbeef",
+            "too_big.sh",
+            5,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds max quarantine size"), "{err}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), "0123456789");
+        let remaining: Vec<_> = fs::read_dir(&vault_dir).unwrap().collect();
+        assert!(remaining.is_empty(), "temp .part file leaked: {remaining:?}");
     }
 }
