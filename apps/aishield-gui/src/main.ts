@@ -152,9 +152,11 @@ function modelStatusLabel(status: ModelStatus | string): string {
     case 'skipped':
       return '规则引擎';
     case 'timeout':
+      return '模型超时';
     case 'error':
+      return '模型错误';
     case 'degraded':
-      return '降级/超时';
+      return '模型降级';
     default:
       return status;
   }
@@ -198,10 +200,37 @@ function setToast(kind: 'ok' | 'err', text: string): void {
   state.toast = { kind, text };
 }
 
-async function refreshAll(): Promise<void> {
+let isComposing = false;
+let pendingBackgroundRender = false;
+let lastPolledSignature = '';
+
+function computePolledSignature(): string {
+  return JSON.stringify({
+    daemonOnline: state.daemonOnline,
+    daemonVersion: state.daemonVersion,
+    modelConfigured: state.modelConfigured,
+    daemonError: state.daemonError,
+    alerts: state.alerts,
+    quarantine: state.quarantine,
+    trust: state.trust,
+    audit: state.audit,
+    managedStatus: state.managedStatus,
+  });
+}
+
+function isInputFocused(): boolean {
+  const active = document.activeElement;
+  return (
+    active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+  );
+}
+
+async function refreshAll(background = false): Promise<void> {
   if (state.refreshing) return;
   state.refreshing = true;
-  render();
+  if (!background) {
+    render();
+  }
 
   try {
     const pong = await pingDaemon();
@@ -229,10 +258,28 @@ async function refreshAll(): Promise<void> {
   } catch (err) {
     state.daemonOnline = false;
     state.daemonVersion = null;
+    state.modelConfigured = false;
+    state.managedStatus = null;
+    state.alerts = [];
     state.daemonError = errorMessage(err);
   } finally {
     state.refreshing = false;
-    render();
+    const nextSig = computePolledSignature();
+    if (background) {
+      if (nextSig !== lastPolledSignature) {
+        if (isComposing || isInputFocused()) {
+          pendingBackgroundRender = true;
+        } else {
+          lastPolledSignature = nextSig;
+          pendingBackgroundRender = false;
+          render();
+        }
+      }
+    } else {
+      lastPolledSignature = nextSig;
+      pendingBackgroundRender = false;
+      render();
+    }
   }
 }
 
@@ -1075,6 +1122,12 @@ function render(): void {
     selEnd = activeEl.selectionEnd;
   }
 
+  const prevContent = root.querySelector<HTMLElement>('.content');
+  const prevContentScrollTop = prevContent?.scrollTop ?? 0;
+  const prevTableWrap = root.querySelector<HTMLElement>('.table-wrap');
+  const prevTableScrollTop = prevTableWrap?.scrollTop ?? 0;
+  const prevTableScrollLeft = prevTableWrap?.scrollLeft ?? 0;
+
   root.replaceChildren();
 
   const shell = el('div', 'shell');
@@ -1140,6 +1193,15 @@ function render(): void {
   shell.append(workspace);
   root.append(shell);
 
+  if (prevContentScrollTop > 0) {
+    content.scrollTop = prevContentScrollTop;
+  }
+  const nextTableWrap = root.querySelector<HTMLElement>('.table-wrap');
+  if (nextTableWrap) {
+    if (prevTableScrollTop > 0) nextTableWrap.scrollTop = prevTableScrollTop;
+    if (prevTableScrollLeft > 0) nextTableWrap.scrollLeft = prevTableScrollLeft;
+  }
+
   if (activeField) {
     const restored = root.querySelector<HTMLInputElement>(
       `input[data-field="${activeField}"]`,
@@ -1153,15 +1215,36 @@ function render(): void {
   }
 }
 
+function flushPendingBackgroundRender(): void {
+  if (pendingBackgroundRender && !isComposing && !isInputFocused()) {
+    lastPolledSignature = computePolledSignature();
+    pendingBackgroundRender = false;
+    render();
+  }
+}
+
 function bootstrap(): void {
+  lastPolledSignature = computePolledSignature();
   render();
   void refreshAll();
   void onRefreshAlerts(() => {
     void refreshAll();
   });
+  document.addEventListener('compositionstart', () => {
+    isComposing = true;
+  });
+  document.addEventListener('compositionend', () => {
+    isComposing = false;
+    flushPendingBackgroundRender();
+  });
+  document.addEventListener('focusout', () => {
+    window.setTimeout(() => {
+      flushPendingBackgroundRender();
+    }, 0);
+  });
   window.setInterval(() => {
     if (!document.hidden) {
-      void refreshAll();
+      void refreshAll(true);
     }
   }, 15000);
 }
