@@ -8,6 +8,7 @@ aishield-core = { path = "../aishield-core" }
 aishield-platform = { path = "../aishield-platform" }
 anyhow.workspace = true
 chrono.workspace = true
+notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

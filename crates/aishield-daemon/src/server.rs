@@ -1,5 +1,6 @@
 use crate::alerts::AlertQueue;
 use crate::protocol::{AlertAction, DaemonRequest, DaemonResponse};
+use crate::watcher::{start_watcher, WatcherHandle, DEFAULT_DEBOUNCE};
 use aishield_core::hash::hash_file_sha256;
 use aishield_core::llm::{LlmConfig, LocalModelJudge, OpenAiCompatProvider};
 use aishield_core::{Decision, ScanReport, ScannerPipeline, Storage, DEFAULT_MAX_FILE_BYTES};
@@ -36,6 +37,7 @@ pub struct DaemonHandle {
     endpoint: IpcEndpoint,
     shutdown: Arc<AtomicBool>,
     accept_exited: Arc<AtomicBool>,
+    watcher: Option<WatcherHandle>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -45,17 +47,23 @@ impl DaemonHandle {
         &self.endpoint
     }
 
-    /// Signals the daemon accept loop to stop.
+    /// Signals the daemon accept loop and filesystem watcher to stop.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(watcher) = &self.watcher {
+            watcher.stop();
+        }
         if !self.accept_exited.load(Ordering::SeqCst) {
             wake_accept_loop(&self.endpoint);
         }
     }
 
-    /// Signals shutdown and waits for the daemon accept loop and workers to exit.
+    /// Signals shutdown and waits for the watcher, daemon accept loop, and workers to exit.
     pub fn join(mut self) -> Result<()> {
         self.shutdown();
+        if let Some(watcher) = self.watcher.take() {
+            watcher.join()?;
+        }
         if let Some(handle) = self.accept_thread.take() {
             handle
                 .join()
@@ -68,6 +76,9 @@ impl DaemonHandle {
 impl Drop for DaemonHandle {
     fn drop(&mut self) {
         self.shutdown();
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
@@ -216,6 +227,35 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
         active_workers,
     });
 
+    let watcher = if config.watch_dirs.is_empty() {
+        None
+    } else {
+        let watch_state = Arc::clone(&state);
+        Some(
+            start_watcher(config.watch_dirs, DEFAULT_DEBOUNCE, move |path| {
+                if watch_state.shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                if path == watch_state.db_path || path.starts_with(&watch_state.quarantine_dir) {
+                    return;
+                }
+                // Open a short-lived Storage handle so `state.storage` is never held across scan/LLM.
+                let Ok(store) = Storage::open(&watch_state.db_path) else {
+                    return;
+                };
+                if let Ok(report) = watch_state
+                    .pipeline
+                    .scan_path(&path, Some(&store), "watch", false)
+                {
+                    if requires_alert(report.decision) {
+                        watch_state.alerts.push("watch", report);
+                    }
+                }
+            })
+            .context("failed to start daemon filesystem watcher")?,
+        )
+    };
+
     let accept_state = Arc::clone(&state);
     let accept_thread = std::thread::Builder::new()
         .name("aishield-daemon-accept".to_string())
@@ -276,6 +316,7 @@ pub fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
         endpoint: config.endpoint,
         shutdown,
         accept_exited,
+        watcher,
         accept_thread: Some(accept_thread),
     })
 }
