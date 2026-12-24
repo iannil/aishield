@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 pub struct Storage {
     pub(crate) conn: Connection,
@@ -16,6 +17,8 @@ impl Storage {
             }
         }
         let conn = Connection::open(db_path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         let s = Self { conn };
         s.migrate()?;
         Ok(s)
@@ -23,6 +26,7 @@ impl Storage {
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         let s = Self { conn };
         s.migrate()?;
         Ok(s)
@@ -62,5 +66,29 @@ impl Storage {
             );",
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_configures_wal_and_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("aishield.db");
+        let store = Storage::open(&db_path).unwrap();
+
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+
+        let timeout_ms: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, 5000);
     }
 }

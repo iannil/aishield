@@ -2,12 +2,15 @@ use crate::hash::hash_file_sha256;
 use crate::model::DEFAULT_MAX_FILE_BYTES;
 use crate::storage::db::Storage;
 use aishield_platform::{ensure_within_root, harden_quarantined_file};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
+
+const MAX_VAULT_FILENAME_BYTES: usize = 240;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineItem {
@@ -18,6 +21,45 @@ pub struct QuarantineItem {
     pub reason_json: String,
     pub quarantined_at: String,
     pub restored_at: Option<String>,
+}
+
+fn generate_vault_nonce_hex() -> Result<String> {
+    let mut buf = [0u8; 4];
+    getrandom::getrandom(&mut buf).map_err(|e| anyhow!("OS CSPRNG unavailable: {e}"))?;
+    Ok(hex::encode(buf))
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn build_vault_filename(ts: &str, sha256: &str, nonce_hex: &str, raw_name: &str) -> String {
+    let prefix = format!("{ts}_{}_{}_", &sha256[..12], nonce_hex);
+    let sanitized: String = raw_name
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == '\0' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let max_name_bytes = MAX_VAULT_FILENAME_BYTES.saturating_sub(prefix.len());
+    let trimmed = truncate_utf8_bytes(&sanitized, max_name_bytes);
+    let safe_name = if trimmed.is_empty() {
+        truncate_utf8_bytes("file", max_name_bytes)
+    } else {
+        trimmed
+    };
+    format!("{prefix}{safe_name}")
 }
 
 impl Storage {
@@ -41,25 +83,64 @@ impl Storage {
                 target.display()
             );
         }
-        fs::create_dir_all(quarantine_dir)?;
+
         let canon = target.canonicalize()?;
+        let canon_meta = fs::symlink_metadata(&canon)
+            .with_context(|| format!("stat canonical {}", canon.display()))?;
+        if canon_meta.file_type().is_symlink() || !canon_meta.is_file() {
+            bail!(
+                "canonical quarantine target is not a regular file: {}",
+                canon.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != (canon_meta.dev(), canon_meta.ino()) {
+                bail!(
+                    "quarantine target changed during canonicalization: {}",
+                    target.display()
+                );
+            }
+        }
+
+        fs::create_dir_all(quarantine_dir)?;
         let sha256 = hash_file_sha256(&canon, DEFAULT_MAX_FILE_BYTES.saturating_mul(50))?;
         let ts = Utc::now().format("%Y%m%d%H%M%S").to_string();
-        let file_name = canon
+        let nonce_hex = generate_vault_nonce_hex()?;
+        let raw_name = canon
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("file");
-        let dest = quarantine_dir.join(format!("{ts}_{}_{}", &sha256[..12], file_name));
+        let vault_filename = build_vault_filename(&ts, &sha256, &nonce_hex, raw_name);
+        let dest = quarantine_dir.join(vault_filename);
 
-        if fs::rename(&canon, &dest).is_err() {
-            fs::copy(&canon, &dest)?;
-            fs::remove_file(&canon)?;
+        let copy_res = (|| -> Result<()> {
+            let mut src = File::open(&canon)?;
+            let mut dst = OpenOptions::new().write(true).create_new(true).open(&dest)?;
+            io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = copy_res {
+            let _ = fs::remove_file(&dest);
+            return Err(err);
         }
-        let hardened = harden_quarantined_file(&dest)?;
-        let verified_vault = ensure_within_root(quarantine_dir, &hardened)?;
-        let now = Utc::now().to_rfc3339();
 
-        self.conn.execute(
+        let verified_vault = match (|| -> Result<PathBuf> {
+            ensure_within_root(quarantine_dir, &dest)?;
+            let hardened = harden_quarantined_file(&dest)?;
+            ensure_within_root(quarantine_dir, &hardened)
+        })() {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = fs::remove_file(&dest);
+                return Err(err);
+            }
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let insert_res = self.conn.execute(
             "INSERT INTO quarantine_items (original_path, vault_path, sha256, reason_json, quarantined_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -69,8 +150,23 @@ impl Storage {
                 reason_json,
                 now
             ],
-        )?;
+        );
+        if let Err(err) = insert_res {
+            let _ = fs::remove_file(&verified_vault);
+            let _ = fs::remove_file(&dest);
+            return Err(err.into());
+        }
         let id = self.conn.last_insert_rowid();
+
+        if let Err(err) = fs::remove_file(&canon) {
+            let _ = self
+                .conn
+                .execute("DELETE FROM quarantine_items WHERE id = ?1", params![id]);
+            let _ = fs::remove_file(&verified_vault);
+            return Err(err)
+                .with_context(|| format!("remove original file {}", canon.display()));
+        }
+
         Ok(QuarantineItem {
             id,
             original_path: canon.to_string_lossy().into_owned(),
@@ -115,15 +211,34 @@ impl Storage {
         if let Some(parent) = orig_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        if fs::rename(&vault_path, &orig_path).is_err() {
-            fs::copy(&vault_path, &orig_path)?;
-            fs::remove_file(&vault_path)?;
+
+        let copy_res = (|| -> Result<()> {
+            let mut src = File::open(&vault_path)?;
+            let mut dst = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&orig_path)?;
+            io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = copy_res {
+            let _ = fs::remove_file(&orig_path);
+            return Err(err);
         }
+
         let now = Utc::now().to_rfc3339();
-        self.conn.execute(
-            "UPDATE quarantine_items SET restored_at = ?1 WHERE id = ?2",
+        let changed = self.conn.execute(
+            "UPDATE quarantine_items SET restored_at = ?1 WHERE id = ?2 AND restored_at IS NULL",
             params![now, id],
         )?;
+        if changed == 0 {
+            let _ = fs::remove_file(&orig_path);
+            bail!("quarantine item {id} was already restored concurrently");
+        }
+
+        fs::remove_file(&vault_path)
+            .with_context(|| format!("remove vault file {}", vault_path.display()))?;
         Ok(orig_path)
     }
 
@@ -214,5 +329,39 @@ mod tests {
         fs::write(&item.vault_path, "tampered").unwrap();
         let err = store.quarantine_restore(item.id).unwrap_err();
         assert!(err.to_string().contains("hash mismatch"));
+    }
+
+    #[test]
+    fn quarantine_unique_filename_and_length_cap() {
+        let long_name = format!("{}.sh", "a".repeat(300));
+        let name1 = build_vault_filename("20261224101010", &"0".repeat(64), "deadbeef", &long_name);
+        let name2 = build_vault_filename("20261224101010", &"0".repeat(64), "cafebabe", &long_name);
+        assert!(name1.len() <= MAX_VAULT_FILENAME_BYTES);
+        assert!(name2.len() <= MAX_VAULT_FILENAME_BYTES);
+        assert_ne!(name1, name2);
+    }
+
+    #[test]
+    fn quarantine_db_failure_rolls_back_vault_and_preserves_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_dir = dir.path().join("vault");
+        let f = dir.path().join("keep_me.sh");
+        fs::write(&f, "important").unwrap();
+
+        let store = Storage::open_in_memory().unwrap();
+        // Force INSERT failure by dropping the quarantine_items table.
+        store
+            .conn
+            .execute_batch("DROP TABLE quarantine_items;")
+            .unwrap();
+
+        let err = store
+            .quarantine_file(&f, &vault_dir, r#"{"rule":"test"}"#)
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        // Original file is preserved and vault directory has no orphaned files.
+        assert_eq!(fs::read_to_string(&f).unwrap(), "important");
+        let remaining: Vec<_> = fs::read_dir(&vault_dir).unwrap().collect();
+        assert!(remaining.is_empty());
     }
 }

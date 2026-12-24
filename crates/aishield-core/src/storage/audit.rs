@@ -19,6 +19,12 @@ pub struct AuditRecord {
     pub findings_json: String,
 }
 
+fn escape_markdown_cell(s: &str) -> String {
+    s.replace(['\r', '\n'], " ")
+        .replace('|', "\\|")
+        .replace('`', "\\`")
+}
+
 impl Storage {
     pub fn audit_record(&self, source: &str, report: &ScanReport) -> Result<()> {
         let now = Utc::now().to_rfc3339();
@@ -72,7 +78,12 @@ impl Storage {
         for r in records {
             out.push_str(&format!(
                 "| {} | {} | {} | {} | {} | `{}` |\n",
-                r.timestamp, r.source, r.final_severity, r.decision, r.model_status, r.target_path
+                r.timestamp,
+                escape_markdown_cell(&r.source),
+                r.final_severity,
+                r.decision,
+                r.model_status,
+                escape_markdown_cell(&r.target_path),
             ));
         }
         Ok(out)
@@ -110,5 +121,28 @@ mod tests {
         let md = store.audit_export_markdown(10).unwrap();
         assert!(md.contains("# aishield Audit Log"));
         assert!(md.contains("`/tmp/SKILL.md`"));
+    }
+
+    #[test]
+    fn audit_export_markdown_escapes_table_and_newline_injection() {
+        let store = Storage::open_in_memory().unwrap();
+        let report = ScanReport {
+            target: "/tmp/evil|name`here\ninjected".into(),
+            sha256: None,
+            trusted_cache_hit: false,
+            layer0_severity: Severity::Medium,
+            final_severity: Severity::Medium,
+            decision: Decision::AskUser,
+            model_status: ModelStatus::Skipped,
+            model_judgment: None,
+            findings: vec![],
+        };
+
+        store.audit_record("src|1`x\ny", &report).unwrap();
+        let md = store.audit_export_markdown(10).unwrap();
+        let data_rows: Vec<&str> = md.lines().skip(4).collect();
+        assert_eq!(data_rows.len(), 1);
+        assert!(data_rows[0].contains("src\\|1\\`x y"));
+        assert!(data_rows[0].contains("`/tmp/evil\\|name\\`here injected`"));
     }
 }

@@ -1,5 +1,5 @@
 use crate::storage::db::Storage;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,9 @@ pub struct TrustEntry {
 
 impl Storage {
     pub fn trust_set(&self, path: &Path, sha256: &str, decision: &str, note: &str) -> Result<()> {
+        if !matches!(decision, "allow" | "block" | "quarantine") {
+            bail!("invalid trust decision '{decision}': expected allow, block, or quarantine");
+        }
         let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
@@ -102,5 +105,18 @@ mod tests {
         assert!(store.trust_revoke(entries[0].id).unwrap());
         assert!(!store.trust_revoke(entries[0].id).unwrap());
         assert_eq!(store.trust_lookup(&f, "abc123").unwrap(), None);
+    }
+
+    #[test]
+    fn trust_set_rejects_invalid_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("SKILL.md");
+        fs::write(&f, "hello").unwrap();
+
+        let store = Storage::open_in_memory().unwrap();
+        let err = store
+            .trust_set(&f, "abc123", "permit_all", "bad")
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid trust decision"));
     }
 }
