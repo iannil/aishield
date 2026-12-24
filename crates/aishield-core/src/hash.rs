@@ -36,12 +36,23 @@ pub fn hash_file_sha256(path: &Path, max_bytes: u64) -> Result<String> {
 }
 
 pub fn read_text_bounded(path: &Path, max_bytes: u64) -> Result<Option<String>> {
-    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    if !meta.is_file() || meta.len() > max_bytes {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > max_bytes {
         return Ok(None);
     }
     let file = File::open(path)?;
-    let mut buf = Vec::with_capacity(meta.len() as usize);
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() || opened_meta.len() > max_bytes {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != meta.dev() || opened_meta.ino() != meta.ino() {
+            return Ok(None);
+        }
+    }
+    let mut buf = Vec::with_capacity(opened_meta.len().min(max_bytes) as usize);
     file.take(max_bytes).read_to_end(&mut buf)?;
     if buf.contains(&0) {
         return Ok(None); // likely binary

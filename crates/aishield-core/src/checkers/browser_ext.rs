@@ -57,7 +57,7 @@ impl BrowserExtChecker {
             return Ok(Vec::new());
         }
 
-        let Some(text) = read_text_bounded(path, ctx.max_file_bytes)? else {
+        let Ok(Some(text)) = read_text_bounded(path, ctx.max_file_bytes) else {
             return Ok(Vec::new());
         };
         let Ok(val) = serde_json::from_str::<Value>(&text) else {
@@ -202,7 +202,9 @@ impl Checker for BrowserExtChecker {
                     .filter_map(|e| e.ok())
                 {
                     if entry.file_type().is_file() && is_manifest_json(entry.path()) {
-                        out.extend(self.scan_file(entry.path(), ctx)?);
+                        if let Ok(hits) = self.scan_file(entry.path(), ctx) {
+                            out.extend(hits);
+                        }
                     }
                 }
                 Ok(out)

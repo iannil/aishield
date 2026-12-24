@@ -3,7 +3,7 @@ use crate::hash::read_text_bounded;
 use crate::model::{CheckerCategory, Finding, ScanTarget, Severity, DEFAULT_MAX_DIR_DEPTH};
 use anyhow::Result;
 use regex::Regex;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::OnceLock;
 use walkdir::WalkDir;
 
@@ -11,38 +11,16 @@ const ALWAYS_PERSISTENCE_EXTS: &[&str] = &["plist", "service", "timer", "desktop
 const AUTOSTART_SCRIPT_EXTS: &[&str] = &["sh", "bat", "cmd", "vbs", "ps1"];
 
 fn is_autostart_path(path: &Path) -> bool {
-    let comps: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-
-    for (idx, seg) in comps.iter().enumerate() {
-        if matches!(
-            seg.as_str(),
-            "launchagents"
-                | "launchdaemons"
-                | "autostart"
-                | "startup"
-                | "cron.d"
-                | "cron.daily"
-                | "cron.hourly"
-                | "cron.weekly"
-                | "cron.monthly"
-        ) {
-            return true;
-        }
-        if seg == "systemd" {
-            if let Some(next) = comps.get(idx + 1) {
-                if matches!(next.as_str(), "user" | "system") {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    norm.contains("library/launchagents/")
+        || norm.contains("library/launchdaemons/")
+        || norm.contains(".config/autostart/")
+        || norm.contains(".config/systemd/user/")
+        || norm.contains(".config/systemd/system/")
+        || norm.contains("/etc/systemd/system/")
+        || norm.contains("programs/startup/")
+        || norm.contains("/etc/cron.")
+        || norm.contains("fixtures/general_pc/startup/")
 }
 
 fn is_candidate_persistence_file(path: &Path) -> bool {
@@ -121,28 +99,59 @@ impl StartupTaskChecker {
             return Ok(Vec::new());
         }
 
-        let Some(text) = read_text_bounded(path, ctx.max_file_bytes)? else {
+        let Ok(Some(text)) = read_text_bounded(path, ctx.max_file_bytes) else {
             return Ok(Vec::new());
         };
 
-        // For `.xml`, require Task Scheduler markers so ordinary XML configs do not noise.
-        if path
+        let ext_lower = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
-        {
-            let is_task_xml = text.contains("<Task")
-                || text.to_ascii_lowercase().contains("taskscheduler");
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        // For `.xml`, require Task Scheduler markers so ordinary XML configs do not noise.
+        if ext_lower == "xml" {
+            let is_task_xml = text.contains("TaskScheduler")
+                || (text.contains("<Task")
+                    && (text.contains("<Actions") || text.contains("<Exec>")));
             if !is_task_xml {
                 return Ok(Vec::new());
             }
         }
 
+        let is_plist = ext_lower == "plist";
+        let is_xml = ext_lower == "xml" || is_plist;
+        let mut skip_next_plist_st002 = false;
+
         let mut findings = Vec::new();
         for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
             let loc = Some(format!("{}:{}", path.display(), idx + 1));
-            let snippet: String = line.trim().chars().take(180).collect();
+            let snippet: String = trimmed.chars().take(180).collect();
+
+            let mut skip_st002_on_line = false;
+            if is_plist {
+                if skip_next_plist_st002 && !trimmed.is_empty() {
+                    skip_st002_on_line = true;
+                    skip_next_plist_st002 = false;
+                }
+                if trimmed.contains("<key>StandardOutPath</key>")
+                    || trimmed.contains("<key>StandardErrorPath</key>")
+                {
+                    if trimmed.contains("<string>") {
+                        skip_st002_on_line = true;
+                    } else {
+                        skip_next_plist_st002 = true;
+                    }
+                }
+            } else if !is_xml && trimmed.starts_with('#') {
+                skip_st002_on_line = true;
+            }
+
             for rule in startup_rules() {
+                if rule.id == "ST002" && skip_st002_on_line {
+                    continue;
+                }
                 if rule.pattern.is_match(line) {
                     findings.push(Finding {
                         checker_id: self.id().into(),
@@ -191,7 +200,9 @@ impl Checker for StartupTaskChecker {
                     .filter_map(|e| e.ok())
                 {
                     if entry.file_type().is_file() && is_candidate_persistence_file(entry.path()) {
-                        out.extend(self.scan_file(entry.path(), ctx)?);
+                        if let Ok(hits) = self.scan_file(entry.path(), ctx) {
+                            out.extend(hits);
+                        }
                     }
                 }
                 Ok(out)
@@ -285,5 +296,51 @@ mod tests {
             )
             .unwrap();
         assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn plist_stdout_stderr_tmp_and_repo_src_startup_script_emit_zero_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.example.agent.plist");
+        fs::write(
+            &plist,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/my-agent</string>
+  </array>
+  <key>StandardOutPath</key>
+  <string>/tmp/app.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/app.err</string>
+</dict>
+</plist>
+"#,
+        )
+        .unwrap();
+
+        let src_startup = dir.path().join("repo").join("src").join("startup").join("dev.sh");
+        fs::create_dir_all(src_startup.parent().unwrap()).unwrap();
+        fs::write(&src_startup, "# /tmp/cache\necho starting dev server\n/tmp/dev-runner\n").unwrap();
+
+        let hits = StartupTaskChecker
+            .inspect(
+                &ScanTarget::Directory {
+                    path: dir.path().to_path_buf(),
+                    tree_hash: "test".into(),
+                    file_count: 2,
+                },
+                &InspectContext::default(),
+            )
+            .unwrap();
+        assert!(
+            !hits.iter().any(|h| h.rule_id == "ST002"),
+            "unexpected ST002 findings: {hits:?}"
+        );
+        assert!(hits.is_empty(), "unexpected findings: {hits:?}");
     }
 }

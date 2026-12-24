@@ -410,7 +410,7 @@ impl AuditPcEntry {
 }
 
 fn audit_pc_dirs(dirs: &[GeneralPcAuditDir], json: bool) -> Result<(i32, String)> {
-    let pipe = ScannerPipeline::default_all(None);
+    let pipe = ScannerPipeline::general_pc();
     let mut entries = Vec::with_capacity(dirs.len());
     let mut flagged = false;
 
@@ -1643,6 +1643,7 @@ mod tests {
         let benign = workspace_fixture("tests/fixtures/general_pc/benign");
         let missing = tmp.path().join("does_not_exist");
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut dirs = vec![
             GeneralPcAuditDir {
                 label: "Downloads",

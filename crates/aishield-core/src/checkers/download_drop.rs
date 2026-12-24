@@ -19,7 +19,7 @@ const DANGEROUS_FINAL_EXTS: &[&str] = &[
 ];
 
 const BENIGN_DOC_IMAGE_EXTS: &[&str] = &[
-    "pdf", "png", "jpg", "jpeg", "gif", "txt", "csv", "md", "docx", "xlsx",
+    "pdf", "png", "jpg", "jpeg", "gif", "webp", "docx", "xlsx", "pptx",
 ];
 
 fn is_bidi_spoof_char(c: char) -> bool {
@@ -80,7 +80,7 @@ impl DownloadDropChecker {
         // DD002: Double extension masquerading as document/media with executable suffix
         let lower_name = name.to_ascii_lowercase();
         let parts: Vec<&str> = lower_name.split('.').collect();
-        if parts.len() >= 3 && !parts[0].is_empty() {
+        if parts.len() >= 3 && !parts[parts.len() - 3].is_empty() {
             let outer_ext = parts[parts.len() - 2];
             let final_ext = parts[parts.len() - 1];
             if MASQUERADE_OUTER_EXTS.contains(&outer_ext)
@@ -101,26 +101,28 @@ impl DownloadDropChecker {
             }
         }
 
-        // DD003: Magic-byte spoofing on benign document/image extensions
+        // DD003: Magic-byte spoofing on benign binary document/image extensions
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext_lower = ext.to_ascii_lowercase();
             if BENIGN_DOC_IMAGE_EXTS.contains(&ext_lower.as_str()) {
-                let mut file = File::open(path)?;
-                let mut header = Vec::with_capacity(16);
-                file.by_ref().take(16).read_to_end(&mut header)?;
-                if let Some(magic_kind) = detect_executable_magic(&header) {
-                    findings.push(Finding {
-                        checker_id: self.id().into(),
-                        rule_id: "DD003".into(),
-                        severity: Severity::Critical,
-                        category: "magic_byte_spoof".into(),
-                        title: format!(
-                            "File with `.{ext_lower}` extension actually starts with {magic_kind}"
-                        ),
-                        location: Some(path.display().to_string()),
-                        evidence: format!("extension=.{ext_lower}, magic={magic_kind}"),
-                        recommendation: "Quarantine immediately; file extension does not match executable binary/script header.".into(),
-                    });
+                if let Ok(mut file) = File::open(path) {
+                    let mut header = Vec::with_capacity(16);
+                    if file.by_ref().take(16).read_to_end(&mut header).is_ok() {
+                        if let Some(magic_kind) = detect_executable_magic(&header) {
+                            findings.push(Finding {
+                                checker_id: self.id().into(),
+                                rule_id: "DD003".into(),
+                                severity: Severity::Critical,
+                                category: "magic_byte_spoof".into(),
+                                title: format!(
+                                    "File with `.{ext_lower}` extension actually starts with {magic_kind}"
+                                ),
+                                location: Some(path.display().to_string()),
+                                evidence: format!("extension=.{ext_lower}, magic={magic_kind}"),
+                                recommendation: "Quarantine immediately; file extension does not match executable binary/script header.".into(),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -158,7 +160,9 @@ impl Checker for DownloadDropChecker {
                     .filter_map(|e| e.ok())
                 {
                     if entry.file_type().is_file() {
-                        out.extend(self.scan_file(entry.path(), ctx)?);
+                        if let Ok(hits) = self.scan_file(entry.path(), ctx) {
+                            out.extend(hits);
+                        }
                     }
                 }
                 Ok(out)
@@ -217,9 +221,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pe = dir.path().join("scan.jpg");
         fs::write(&pe, b"MZ\x90\x00not-a-jpeg").unwrap();
-        let elf = dir.path().join("notes.txt");
+        let elf = dir.path().join("diagram.png");
         fs::write(&elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
-        let macho = dir.path().join("table.csv");
+        let macho = dir.path().join("slides.pptx");
         fs::write(&macho, [0xCF, 0xFA, 0xED, 0xFE, 0x00, 0x00]).unwrap();
 
         let target = ScanTarget::Directory {
@@ -232,6 +236,37 @@ mod tests {
             .unwrap();
         let dd003_count = hits.iter().filter(|h| h.rule_id == "DD003").count();
         assert_eq!(dd003_count, 3);
+    }
+
+    #[test]
+    fn plain_text_and_csv_starting_with_shebang_or_mz_do_not_trigger_dd003_and_dotfile_dd002_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.txt");
+        fs::write(&notes, "#!/bin/sh\necho example snippet in notes\n").unwrap();
+        let csv = dir.path().join("countries.csv");
+        fs::write(&csv, "MZ,Mozambique\nUS,United States\n").unwrap();
+        let dot_double = dir.path().join(".invoice.pdf.exe");
+        fs::write(&dot_double, "synthetic").unwrap();
+
+        let hits = DownloadDropChecker
+            .inspect(
+                &ScanTarget::Directory {
+                    path: dir.path().to_path_buf(),
+                    tree_hash: "test".into(),
+                    file_count: 3,
+                },
+                &InspectContext::default(),
+            )
+            .unwrap();
+        assert!(
+            !hits.iter().any(|h| h.rule_id == "DD003"),
+            "unexpected DD003 on .txt/.csv: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|h| h.rule_id == "DD002" && h.evidence == ".invoice.pdf.exe"),
+            "expected DD002 on .invoice.pdf.exe: {hits:?}"
+        );
     }
 
     #[test]

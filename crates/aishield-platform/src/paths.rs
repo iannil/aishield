@@ -49,60 +49,72 @@ pub struct GeneralPcAuditDir {
 pub fn general_pc_audit_dirs() -> Vec<GeneralPcAuditDir> {
     let mut out = Vec::new();
     let home = dirs::home_dir();
+    let downloads = dirs::download_dir().or_else(|| home.as_ref().map(|h| h.join("Downloads")));
+    let config = dirs::config_dir().or_else(|| home.as_ref().map(|h| h.join(".config")));
 
     #[cfg(target_os = "macos")]
-    if let Some(home) = home {
-        out.push(GeneralPcAuditDir {
-            label: "LaunchAgents",
-            path: home.join("Library").join("LaunchAgents"),
-        });
-        out.push(GeneralPcAuditDir {
-            label: "Downloads",
-            path: home.join("Downloads"),
-        });
-        out.push(GeneralPcAuditDir {
-            label: "ChromeExtensions",
-            path: home
-                .join("Library")
-                .join("Application Support")
-                .join("Google")
-                .join("Chrome")
-                .join("Default")
-                .join("Extensions"),
-        });
-        out.push(GeneralPcAuditDir {
-            label: "EdgeExtensions",
-            path: home
-                .join("Library")
-                .join("Application Support")
-                .join("Microsoft Edge")
-                .join("Default")
-                .join("Extensions"),
-        });
+    {
+        if let Some(ref home) = home {
+            out.push(GeneralPcAuditDir {
+                label: "LaunchAgents",
+                path: home.join("Library").join("LaunchAgents"),
+            });
+        }
+        if let Some(downloads) = downloads {
+            out.push(GeneralPcAuditDir {
+                label: "Downloads",
+                path: downloads,
+            });
+        }
+        let app_support = dirs::config_dir()
+            .or_else(|| home.as_ref().map(|h| h.join("Library").join("Application Support")));
+        if let Some(app_support) = app_support {
+            out.push(GeneralPcAuditDir {
+                label: "ChromeExtensions",
+                path: app_support
+                    .join("Google")
+                    .join("Chrome")
+                    .join("Default")
+                    .join("Extensions"),
+            });
+            out.push(GeneralPcAuditDir {
+                label: "EdgeExtensions",
+                path: app_support
+                    .join("Microsoft Edge")
+                    .join("Default")
+                    .join("Extensions"),
+            });
+        }
+        let _ = config;
     }
 
     #[cfg(target_os = "linux")]
-    if let Some(home) = home {
-        out.push(GeneralPcAuditDir {
-            label: "SystemdUser",
-            path: home.join(".config").join("systemd").join("user"),
-        });
-        out.push(GeneralPcAuditDir {
-            label: "XdgAutostart",
-            path: home.join(".config").join("autostart"),
-        });
-        out.push(GeneralPcAuditDir {
-            label: "Downloads",
-            path: home.join("Downloads"),
-        });
-        out.push(GeneralPcAuditDir {
-            label: "ChromeExtensions",
-            path: home
-                .join(".config")
-                .join("google-chrome")
-                .join("Default")
-                .join("Extensions"),
-        });
+    {
+        if let Some(ref config) = config {
+            out.push(GeneralPcAuditDir {
+                label: "SystemdUser",
+                path: config.join("systemd").join("user"),
+            });
+            out.push(GeneralPcAuditDir {
+                label: "XdgAutostart",
+                path: config.join("autostart"),
+            });
+        }
+        if let Some(downloads) = downloads {
+            out.push(GeneralPcAuditDir {
+                label: "Downloads",
+                path: downloads,
+            });
+        }
+        if let Some(config) = config {
+            out.push(GeneralPcAuditDir {
+                label: "ChromeExtensions",
+                path: config
+                    .join("google-chrome")
+                    .join("Default")
+                    .join("Extensions"),
+            });
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -110,7 +122,7 @@ pub fn general_pc_audit_dirs() -> Vec<GeneralPcAuditDir> {
         let appdata = std::env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(dirs::config_dir);
+            .or(config);
         if let Some(appdata) = appdata {
             out.push(GeneralPcAuditDir {
                 label: "Startup",
@@ -122,10 +134,10 @@ pub fn general_pc_audit_dirs() -> Vec<GeneralPcAuditDir> {
                     .join("Startup"),
             });
         }
-        if let Some(home) = home {
+        if let Some(downloads) = downloads {
             out.push(GeneralPcAuditDir {
                 label: "Downloads",
-                path: home.join("Downloads"),
+                path: downloads,
             });
         }
         let local_appdata = std::env::var_os("LOCALAPPDATA")
@@ -155,11 +167,14 @@ pub fn general_pc_audit_dirs() -> Vec<GeneralPcAuditDir> {
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    if let Some(home) = home {
-        out.push(GeneralPcAuditDir {
-            label: "Downloads",
-            path: home.join("Downloads"),
-        });
+    {
+        let _ = config;
+        if let Some(downloads) = downloads {
+            out.push(GeneralPcAuditDir {
+                label: "Downloads",
+                path: downloads,
+            });
+        }
     }
 
     out
