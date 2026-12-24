@@ -1,4 +1,5 @@
 pub mod checker;
+pub mod checkers;
 pub mod hash;
 pub mod model;
 
