@@ -62,6 +62,22 @@ fn build_vault_filename(ts: &str, sha256: &str, nonce_hex: &str, raw_name: &str)
     format!("{prefix}{safe_name}")
 }
 
+fn copy_file_new(src: &Path, dst: &Path) -> Result<()> {
+    let mut src_file = File::open(src)?;
+    // Open dst with create_new(true) outside cleanup so AlreadyExists never deletes an existing target.
+    let mut dst_file = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let write_res = (|| -> io::Result<()> {
+        io::copy(&mut src_file, &mut dst_file)?;
+        dst_file.sync_all()
+    })();
+    if let Err(err) = write_res {
+        drop(dst_file);
+        let _ = fs::remove_file(dst);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 impl Storage {
     pub fn quarantine_file(
         &self,
@@ -115,25 +131,23 @@ impl Storage {
         let vault_filename = build_vault_filename(&ts, &sha256, &nonce_hex, raw_name);
         let dest = quarantine_dir.join(vault_filename);
 
-        let copy_res = (|| -> Result<()> {
-            let mut src = File::open(&canon)?;
-            let mut dst = OpenOptions::new().write(true).create_new(true).open(&dest)?;
-            io::copy(&mut src, &mut dst)?;
-            dst.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = copy_res {
+        copy_file_new(&canon, &dest)?;
+
+        if let Err(err) = ensure_within_root(quarantine_dir, &dest) {
             let _ = fs::remove_file(&dest);
             return Err(err);
         }
-
-        let verified_vault = match (|| -> Result<PathBuf> {
-            ensure_within_root(quarantine_dir, &dest)?;
-            let hardened = harden_quarantined_file(&dest)?;
-            ensure_within_root(quarantine_dir, &hardened)
-        })() {
+        let hardened = match harden_quarantined_file(&dest) {
             Ok(p) => p,
             Err(err) => {
+                let _ = fs::remove_file(&dest);
+                return Err(err.into());
+            }
+        };
+        let verified_vault = match ensure_within_root(quarantine_dir, &hardened) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = fs::remove_file(&hardened);
                 let _ = fs::remove_file(&dest);
                 return Err(err);
             }
@@ -212,20 +226,7 @@ impl Storage {
             fs::create_dir_all(parent)?;
         }
 
-        let copy_res = (|| -> Result<()> {
-            let mut src = File::open(&vault_path)?;
-            let mut dst = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&orig_path)?;
-            io::copy(&mut src, &mut dst)?;
-            dst.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = copy_res {
-            let _ = fs::remove_file(&orig_path);
-            return Err(err);
-        }
+        copy_file_new(&vault_path, &orig_path)?;
 
         let now = Utc::now().to_rfc3339();
         let changed = self.conn.execute(
@@ -314,10 +315,11 @@ mod tests {
             .quarantine_file(&f, &vault_dir, r#"{"rule":"test"}"#)
             .unwrap();
 
-        // Create conflicting destination file -> restore refuses overwrite
+        // Create conflicting destination file -> restore refuses overwrite and preserves it
         fs::write(&f, "replacement").unwrap();
         let err = store.quarantine_restore(item.id).unwrap_err();
         assert!(err.to_string().contains("already exists"));
+        assert_eq!(fs::read_to_string(&f).unwrap(), "replacement");
         fs::remove_file(&f).unwrap();
 
         // Tamper vault file -> restore refuses hash mismatch
@@ -363,5 +365,19 @@ mod tests {
         assert_eq!(fs::read_to_string(&f).unwrap(), "important");
         let remaining: Vec<_> = fs::read_dir(&vault_dir).unwrap().collect();
         assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn copy_file_new_preserves_existing_target_on_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.txt");
+        let dst = dir.path().join("dst.txt");
+        fs::write(&src, "new content").unwrap();
+        fs::write(&dst, "preexisting").unwrap();
+
+        let err = copy_file_new(&src, &dst).unwrap_err();
+        let io_err = err.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(io_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "preexisting");
     }
 }
